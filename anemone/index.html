@@ -31,6 +31,9 @@ const SPACING    = 0.050;  // distance between stalks (the view is roughly 3.2 x
 const SWELL      = 0.25;   // idle sway, radians
 const PART_R     = 0.19;   // how far the cursor parts the stalks
 const GRIP_R     = 0.58;   // how far away stalks reach for a held cursor
+const FINGER_R   = 0.045;  // size of the held fingertip that they close around
+const SQUEEZE    = 0.42;   // how tightly they crowd in: lower is tighter, and under about 0.4 they collide
+const TWIST      = 0.25;   // how far the huddle turns, radians
 const FLOW_GAIN  = 1.5;    // how strongly moving water bends a stalk
 const FLOW_DECAY = 0.75;   // how quickly the water calms, per second
 const FISH_AFTER = 5;      // seconds of stillness before the fish visits
@@ -243,6 +246,7 @@ function program(vs, fs) {
 let hx = 1.6, hy = 1;            // half extents of the view at the seabed
 let count = 0;
 let stat, dyn, vel, rate;        // per-stalk arrays
+let goal, held, pairs;           // where each gripping bulb is headed, which are gripping, and neighbours
 
 // Poisson-disc scatter: irregular, but never clumped or gappy
 function scatter(X, Y, d, rand) {
@@ -281,6 +285,7 @@ function plant() {
   stat = new Float32Array(count * 6);
   dyn = new Float32Array(count * 5);
   vel = new Float32Array(count * 4);
+  goal = new Float32Array(count * 2); held = new Uint8Array(count);
   rate = new Float32Array(count * 3);       // stiffness, resting lean x, y
   pts.forEach(([x, y], i) => {
     const mound = 0.5 + 0.25 * Math.sin(x * 3.1 + 1.3 * Math.sin(y * 2.3)) + 0.25 * Math.sin(y * 3.7 - x * 1.4 + 2);
@@ -292,6 +297,12 @@ function plant() {
     dyn[i * 5] = dyn[i * 5 + 2] = Math.cos(a) * lean;
     dyn[i * 5 + 1] = dyn[i * 5 + 3] = Math.sin(a) * lean;
   });
+  const near = [];
+  for (let i = 0; i < count; i++) for (let j = i + 1; j < count; j++) {
+    const dx = pts[i][0] - pts[j][0], dy = pts[i][1] - pts[j][1];
+    if (dx * dx + dy * dy < 0.0121) near.push(i, j);
+  }
+  pairs = new Uint16Array(near);
 }
 
 // ---------------------------------------------------------------- water
@@ -433,6 +444,50 @@ function swim(dt) {
   if (Math.abs(fish.x) > hx + 0.24 || Math.abs(fish.y) > hy + 0.24) { fish.on = false; fish.rest = 6 + Math.random() * 8; }
 }
 
+// ---------------------------------------------------------------- gripping
+// How far sideways the tip of a stalk gets for a given bend, as a fraction of its height
+const REACH_BEND = 1.7, REACH = new Float32Array(65);
+for (let i = 0; i < 65; i++) for (let n = 0; n < 16; n++) {
+  const s = (n + 0.5) / 16;
+  REACH[i] += Math.sin(i / 64 * REACH_BEND * s * (1.6 - 0.6 * s)) / 16;
+}
+// and the bend that gets it there
+function bendFor(reach) {
+  let i = 1;
+  while (i < 64 && REACH[i] < reach) i++;
+  return (i - 1 + clamp((reach - REACH[i - 1]) / (REACH[i] - REACH[i - 1]), 0, 1)) / 64 * REACH_BEND;
+}
+// Stalks near a held cursor crowd in around the fingertip. The whole patch shrinks inwards
+// together, by no more than the bulbs have room for, so neighbours stay neighbours: only
+// they can collide, and any that still overlap are nudged apart.
+function huddle(dt) {
+  if (ptr.grip <= 0.01) { held.fill(0); return; }
+  const finger = FINGER_R * (1 + 0.12 * Math.sin(time * 5)), ease = 1 - Math.exp(-dt * 7);
+  for (let i = 0; i < count; i++) {
+    const x = stat[i * 6], y = stat[i * 6 + 1], h = stat[i * 6 + 2], g = i * 2;
+    const dx = x - ptr.x, dy = y - ptr.y, d2 = dx * dx + dy * dy;
+    if (d2 >= GRIP_R * GRIP_R) { held[i] = 0; continue; }
+    if (!held[i]) {                                  // start from where the bulb is now
+      const bx = dyn[i * 5 + 2], by = dyn[i * 5 + 3], m = Math.sqrt(bx * bx + by * by) + 1e-6;
+      const far = REACH[Math.round(Math.min(1, m / REACH_BEND) * 64)] * h / m;
+      goal[g] = x + bx * far; goal[g + 1] = y + by * far; held[i] = 1;
+    }
+    const d = Math.sqrt(d2) + 1e-6, to = Math.sqrt(finger * finger + d2 * SQUEEZE) / d;
+    const a = TWIST * (1 - d / GRIP_R), c = Math.cos(a) * to, s = Math.sin(a) * to;
+    goal[g] += (ptr.x + dx * c - dy * s - goal[g]) * ease;
+    goal[g + 1] += (ptr.y + dy * c + dx * s - goal[g + 1]) * ease;
+  }
+  for (let pass = 0; pass < 3; pass++) for (let p = 0; p < pairs.length; p += 2) {
+    const i = pairs[p], j = pairs[p + 1];
+    if (!held[i] || !held[j]) continue;
+    const a = i * 2, b = j * 2, dx = goal[a] - goal[b], dy = goal[a + 1] - goal[b + 1];
+    const R = stat[i * 6 + 3] + stat[j * 6 + 3], d2 = dx * dx + dy * dy;
+    if (d2 >= R * R) continue;
+    const d = Math.sqrt(d2) + 1e-6, f = (R - d) * 0.5 / d;
+    goal[a] += dx * f; goal[a + 1] += dy * f; goal[b] -= dx * f; goal[b + 1] -= dy * f;
+  }
+}
+
 // ---------------------------------------------------------------- stalks
 function step(dt) {
   time += dt;
@@ -449,6 +504,7 @@ function step(dt) {
 
   swim(dt);
   flow(dt);
+  huddle(dt);
   for (const r of rings) r.t += dt;
   rings = rings.filter(r => r.t < 2.6);
 
@@ -492,13 +548,13 @@ function step(dt) {
       fx -= dx / dist * f; fy -= dy / dist * f;
       excite += part * k * 0.3;
     }
-    if (grip > 0.01 && dist < GRIP_R) {
-      // reach for the cursor, wrapping round it with a slight spiral
+    if (held[i]) {
+      // reach for this bulb's own place in the huddle
       const k = grip * smooth(GRIP_R, GRIP_R * 0.45, dist);
-      const a = Math.min(MAX_BEND, dist / h * 2.1), pulse = 1 + 0.07 * Math.sin(t * 5 - dist * 14);
-      const nx = dx / dist, ny = dy / dist;
-      fx += ((nx - ny * 0.32) * a * pulse - fx) * k;
-      fy += ((ny + nx * 0.32) * a * pulse - fy) * k;
+      const nx = goal[i * 2] - x, ny = goal[i * 2 + 1] - y, m = Math.sqrt(nx * nx + ny * ny) + 1e-6;
+      const a = bendFor(m / h) / m;
+      fx += (nx * a - fx) * k;
+      fy += (ny * a - fy) * k;
       excite += k * 0.75;
       soft = 1 - 0.35 * k; damp = 1 + 0.5 * k;
     }
