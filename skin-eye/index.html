@@ -1,0 +1,1195 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>skin-eye</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #140a0c; }
+  canvas {
+    position: fixed; inset: 0; width: 100%; height: 100%; display: block;
+    touch-action: none; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none;
+  }
+  #hint, #mute, #flip {
+    font: 15px/1.5 ui-rounded, "Avenir Next", system-ui, sans-serif; color: #fff1e4; background: #1d1626;
+  }
+  #hint {
+    position: fixed; left: 50%; bottom: max(20px, env(safe-area-inset-bottom)); transform: translateX(-50%);
+    box-sizing: border-box; width: max-content; max-width: calc(100% - 32px);
+    margin: 0; padding: 8px 18px; border-radius: 22px; text-align: center; pointer-events: none; transition: opacity 1.2s;
+  }
+  #hint.gone { opacity: 0; }
+  #mute { right: 16px; }
+  #flip { left: 16px; }
+  #mute, #flip {
+    position: fixed; top: max(16px, env(safe-area-inset-top)); min-height: 44px;
+    border: 0; border-radius: 22px; padding: 0 16px; cursor: pointer; opacity: 0.75;
+  }
+  #mute:hover, #mute:focus-visible, #flip:hover, #flip:focus-visible { opacity: 1; }
+  /* real controls for keyboards and screen readers, laid over the inked one */
+  .key { position: fixed; margin: 0; padding: 0; border: 0; background: none; appearance: none; -webkit-appearance: none;
+         pointer-events: none; color: transparent; border-radius: 40px; }
+  .key:focus { outline: none; }
+  .key:focus-visible, #mute:focus-visible, #flip:focus-visible { outline: 3px solid #fff1e4; outline-offset: 2px; box-shadow: 0 0 0 9px #1d1626; }
+</style>
+</head>
+<body>
+<canvas id="c" aria-hidden="true"></canvas>
+<button class="key" id="kEye" role="switch" aria-label="Eye: open" aria-checked="true"></button>
+<button id="flip">Turn over</button>
+<button id="mute">Mute</button>
+<p id="hint">Move, and it watches. Press the eye to shut it. Drag to turn it over.</p>
+
+<script>
+'use strict';
+// ---------------------------------------------------------------- tunables
+const DEPTH   = 0.012;    // how far under the surface the ink begins
+const THICK   = 0.10;    // how far down it has sunk over the years
+const AGE     = 1.0;      // blurred edges, patches and lost pigment: 0 is freshly healed
+const FADE    = 0.90;     // how strongly the ink still shows
+const CLOSE   = 2.6;      // how near the skin is: its creases and freckles grow, the tattoo does not
+const MELANIN = 1.5;      // freckles and uneven brown in the top layer
+const SHAPE   = [1.13, 0.97, 0.43];   // half width, half height, half thickness
+const BOX     = 2.45;     // 2 is an egg; higher is squarer in the shoulder, like a puck
+const LEAN    = 0.90;     // how far it turns to face the pointer
+const GLOW    = 2.0;      // light coming through the flesh from the lamp behind
+const REFORM  = 3.4;      // seconds for the ink to let go, wander and settle into the other eye
+const GLANCE  = 5.5;      // the same for the iris alone, when it looks somewhere else
+const DRIFT   = 1.0;      // how far loose ink wanders
+const RIPPLE  = 3.90;     // strength of shock waves through the skin
+const GAP     = 0.075;    // clear skin kept between two blades
+const PUPIL   = 2;      // how wide the pupil gets
+const LASH    = 0;        // length of the lashes: 0 is none, 1 is short
+const FOLDS   = 0;        // creases round the eye, as on a face: 0 is none, 1 is a full set
+const BALL    = 0.25;     // size of the eyeball. The lids, iris and all the rest go with it
+const BULGE   = 0.05;     // how far it stands out of the pebble
+const BLINK   = 4.5;      // seconds between blinks, on average
+const NERVES  = 1.0;      // how easily it flinches
+
+const $ = id => document.getElementById(id);
+const canvas = $('c'), hint = $('hint');
+const gl = canvas.getContext('webgl2', { alpha: false, antialias: false, powerPreference: 'high-performance' });
+const calm = matchMedia('(prefers-reduced-motion: reduce)');
+const clamp = (x, a, b) => x < a ? a : x > b ? b : x;
+const smooth = (a, b, x) => { x = clamp((x - a) / (b - a), 0, 1); return x * x * (3 - 2 * x); };
+const mix = (a, b, t) => a + (b - a) * t;
+const between = (a, b) => a + Math.random() * (b - a);
+const TAU = Math.PI * 2;
+const EYE_SCALE = BALL / 0.58;             // the eye was modelled at 0.58, and is worked out at that size
+
+// ---------------------------------------------------------------- shaders
+const FLAT_VS = `#version 300 es
+layout(location=0) in vec2 aAt;
+out vec2 vUv;
+void main() { vUv = aAt * 0.5 + 0.5; gl_Position = vec4(aAt, 0, 1); }`;
+
+const NOISE = `
+uniform sampler2D uDice;                  // random numbers: each texel holds its own and its three neighbours', so one look is enough
+float hash(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
+float noise(vec2 p) {
+  vec2 i = floor(p), f = p - i; f = f * f * (3.0 - 2.0 * f);
+  vec4 d = texelFetch(uDice, ivec2(i) & 255, 0);
+  return mix(mix(d.r, d.g, f.x), mix(d.b, d.a, f.x), f.y);
+}`;
+
+// The ink is a real store of pigment. While stirred it is carried about by slow eddies and thins out; then it is
+// drawn to the new drawing and sets there, sooner in some places than others.
+// red: pigment now. green: the stain it leaves behind, which takes longer to go
+const SPAN = 1.8;         // half width of the ink's patch of skin, in eye units
+const INK_FS = `#version 300 es
+precision highp float;
+in vec2 vUv;
+uniform sampler2D uWas, uWant;
+uniform vec4 uStir;                       // where, how wide, how far through (1 = settled)
+uniform float uDt, uTime, uDrift;
+out vec4 o;
+${NOISE}
+float swirl(vec2 p) {                      // noise with no kinks in its slope, so eddies come out round
+  vec2 i = floor(p), f = p - i; f = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+  vec4 d = texelFetch(uDice, ivec2(i) & 255, 0);
+  return mix(mix(d.r, d.g, f.x), mix(d.b, d.a, f.x), f.y);
+}
+float psi(vec2 q) {
+  const mat2 A = mat2(0.80, 0.60, -0.60, 0.80), B = mat2(0.28, 0.96, -0.96, 0.28);
+  return swirl(A * q * 1.5 + vec2(uTime * 0.21, 3.0)) * 0.42 + swirl(B * q * 3.1 + vec2(7.0, uTime * 0.31)) * 0.17 + swirl(q * 6.3 - uTime * 0.37) * 0.045;
+}
+float want(vec2 uv, float lod) { return textureLod(uWant, uv, lod).r; }
+void main() {
+  vec2 q = (vUv * 2.0 - 1.0) * ${SPAN.toFixed(2)};
+  float k = uStir.w, here = smoothstep(uStir.z, uStir.z * 0.6, length(q - uStir.xy));
+  float loose = smoothstep(0.0, 0.16, k) * smoothstep(0.88, 0.40, k) * here, gather = smoothstep(0.28, 0.75, k) * here;
+  float T = want(vUv, 0.0);
+  // eddies, and a pull up the slope of the new drawing, seen from far off
+  const float E = 0.02;
+  vec2 v = vec2(psi(q + vec2(0, E)) - psi(q - vec2(0, E)), psi(q - vec2(E, 0)) - psi(q + vec2(E, 0))) / (2.0 * E) * 0.62 * loose * smoothstep(1.75, 1.35, length(q));
+  vec2 e = vec2(12.0) / vec2(textureSize(uWant, 0)), pull = vec2(0);
+  for (int i = 0; i < 2; i++) { float lod = 4.0 + 1.5 * float(i); pull += vec2(want(vUv + vec2(e.x, 0), lod) - want(vUv - vec2(e.x, 0), lod), want(vUv + vec2(0, e.y), lod) - want(vUv - vec2(0, e.y), lod)); }
+  v += pull / (length(pull) + 0.06) * 0.75 * gather * (1.0 - T) * (1.0 - smoothstep(0.80, 0.95, k));
+  v *= uDrift;
+  vec2 from = vUv - v * uDt / ${(SPAN * 2).toFixed(2)}, px = 2.6 / vec2(textureSize(uWas, 0));
+  vec2 was = textureLod(uWas, from, 0.0).rg;
+  float round_ = 0.25 * (textureLod(uWas, from + vec2(px.x, 0), 0.0).r + textureLod(uWas, from - vec2(px.x, 0), 0.0).r + textureLod(uWas, from + vec2(0, px.y), 0.0).r + textureLod(uWas, from - vec2(0, px.y), 0.0).r);
+  float D = mix(was.r, round_, 0.65 * loose);
+  D *= 1.0 - uDt * loose * 0.35;                                 // spreading thin
+  // setting: it needs loose ink close by to draw on, until the very end
+  float late = 0.55 * noise(q * 2.6 + 40.0) + 0.45 * noise(q * 8.0 + 9.0);
+  float set = smoothstep(0.26 + 0.34 * late, 0.52 + 0.34 * late, k), close = smoothstep(0.02, 0.30, textureLod(uWas, vUv, 4.0).r);
+  float rate = (T > D ? 3.6 * mix(0.25, 1.0, close) : 2.6) * set + 16.0 * smoothstep(0.84, 1.0, k);
+  D = mix(D, T, k >= 1.0 ? 1.0 : (1.0 - exp(-rate * uDt)) * mix(1.0, here, step(k, 0.84)));
+  float stain = was.g + (D - was.g) * (1.0 - exp(-uDt * (D > was.g ? 3.0 : 0.30)));
+  vec2 rim = smoothstep(vec2(1.0), vec2(0.94), abs(vUv * 2.0 - 1.0));   // nothing gets out at the edge
+  o = vec4(vec2(D, stain) * rim.x * rim.y, 0, 1);
+}`;
+
+const REACH = 1.75;       // how far the skin is mapped out from the middle of each face
+// melanin never moves, so it is painted once
+const BROWN_FS = `#version 300 es
+precision highp float;
+precision highp int;
+in vec2 vUv;
+out vec4 o;
+${NOISE}
+// freckles: at most one to a cell, each its own size and strength, ragged at the edge
+float freckles(vec2 p, float some) {
+  p += 0.22 * (vec2(noise(p * 2.7), noise(p * 2.7 + 33.0)) - 0.5) + 0.07 * (vec2(noise(p * 9.0), noise(p * 9.0 + 33.0)) - 0.5);
+  vec2 i = floor(p); float m = 0.0;
+  for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++) {
+    vec2 c = i + vec2(x, y); vec4 d = texelFetch(uDice, ivec2(c * 3.0) & 255, 0), e = texelFetch(uDice, ivec2(c * 3.0 + 101.0) & 255, 0);
+    float size = mix(0.10, 0.36, e.r * e.r);
+    m += step(d.b, some) * mix(0.35, 1.0, d.a) * smoothstep(size, size * 0.15, length(p - c - 0.2 - 0.6 * d.rg));
+  }
+  return min(m, 1.2);
+}
+float fbm(vec2 p) { return noise(p) * 0.55 + noise(p * 2.1 + 5.0) * 0.29 + noise(p * 4.3 + 11.0) * 0.16; }
+void main() {
+  float side = step(0.5, vUv.x);                                 // left half: the front. right half: the back
+  vec2 near = ((vec2(fract(vUv.x * 2.0), vUv.y) * 2.0 - 1.0) * ${REACH.toFixed(2)} + side * vec2(37.0, 19.0)) / ${CLOSE.toFixed(2)};
+  float drift = smoothstep(0.30, 0.72, fbm(near * 3.2 + 90.0)), few = 0.16 + 0.40 * smoothstep(0.35, 0.70, noise(near * 2.6 + 140.0));
+  float brown = 0.62 * drift + 0.85 * freckles(near * 8.5 + 20.0, few) + 0.42 * freckles(near * 21.0 + 60.0, few) + 0.30 * (noise(near * 34.0) - 0.5);
+  o = vec4((brown + 0.2) * 0.5 + (hash(gl_FragCoord.xy) - 0.5) / 255.0, 0, 0, 1);
+}`;
+
+// The real eye. The ball sits inside the pebble; the lids are the pebble's own skin stretched over it, with a slot cut through.
+// q is a place on the ball, laid flat. This much is shared by the skin and the lashes
+const LIDS = `
+uniform vec3 uBall, uLid;                 // middle of the ball; how open: upper, lower; how hard it is squeezed
+uniform mat3 uLook;                       // the ball's own axes. the third is where it looks
+const float S = ${EYE_SCALE.toFixed(4)}, R = 0.580, T = 0.060, A = 0.480, TIP = 0.035, DOME = 0.067;
+float shut(float x) { return -0.022 * (1.0 - x * x / (A * A)); }
+float upper(float x) { return mix(shut(x), 0.300 * (1.0 - x * x / (A * A)) * (1.0 - 0.24 * x / A), uLid.x); }
+float lower(float x) { return mix(shut(x), -0.225 * (1.0 - x * x / (A * A)) * (1.0 + 0.28 * x / A), uLid.y); }
+float swell(float c) { return DOME * smoothstep(0.78, 1.0, c) * smoothstep(0.70, 0.95, c); }     // the lid rides over the clear dome
+`;
+
+const SKIN_FS = `#version 300 es
+precision highp float;
+precision highp int;
+in vec2 vUv;
+uniform vec2 uHalf;                       // half the view, in skin units
+uniform sampler2D uSheet, uPelt, uInkBack, uBrown;
+uniform float uPupil;
+uniform mat3 uTurn;                       // from the pebble to the room
+uniform vec3 uBody, uSeat;                // half sizes just now; where it floats
+uniform float uSide, uPx;                 // which face the springy sheet is on; size of a pixel
+uniform vec3 uGrid;                       // half extents, cell size
+uniform vec3 uEye;                        // where, size
+uniform float uFlush, uInkPx;
+out vec4 o;
+const vec3 LAMP = vec3(-0.560, 0.600, 0.571), BEHIND = vec3(0.40, 0.56, -0.725);
+vec3 sheet(vec2 p) {
+  vec2 size = vec2(textureSize(uSheet, 0));
+  vec2 g = (p + uGrid.xy) / uGrid.z, i = floor(g), f = g - i, e = 1.0 - f;
+  vec2 w0 = e * e * e / 6.0, w1 = 2.0 / 3.0 - 0.5 * f * f * (2.0 - f);
+  vec2 w3 = f * f * f / 6.0, w2 = 1.0 - w0 - w1 - w3;
+  vec2 a = w0 + w1, b = w2 + w3;
+  vec2 u = (i - 0.5 + w1 / a) / size, v = (i + 1.5 + w3 / b) / size;
+  return a.y * (a.x * textureLod(uSheet, u, 0.0).xyz + b.x * textureLod(uSheet, vec2(v.x, u.y), 0.0).xyz)
+       + b.y * (a.x * textureLod(uSheet, vec2(u.x, v.y), 0.0).xyz + b.x * textureLod(uSheet, v, 0.0).xyz);
+}
+${NOISE}
+${LIDS}
+float fbm(vec2 p) { return noise(p) * 0.55 + noise(p * 2.1 + 5.0) * 0.29 + noise(p * 4.3 + 11.0) * 0.16; }
+// pigment at a place, blurred: a cubic filter over the blurred copies, so there is no staircase
+vec2 pigment(vec2 uv, float lod, float side) { return textureLod(uInkBack, uv, lod).rg; }
+float ink(vec2 p, float blur, float side) {
+  float lod = max(log2(blur * uInkPx), 0.0); vec2 size = vec2(textureSize(uInkBack, 0)) / exp2(lod);
+  vec2 g = ((p - uEye.xy) / (uEye.z * ${(SPAN * 2).toFixed(2)}) + 0.5) * size - 0.5, i = floor(g), f = g - i, e = 1.0 - f;
+  vec2 w0 = e * e * e / 6.0, w1 = 2.0 / 3.0 - 0.5 * f * f * (2.0 - f), w3 = f * f * f / 6.0, w2 = 1.0 - w0 - w1 - w3, a = w0 + w1, b = w2 + w3;
+  vec2 u = (i - 0.5 + w1 / a) / size, v = (i + 1.5 + w3 / b) / size;
+  vec2 c = a.y * (a.x * pigment(u, lod, side) + b.x * pigment(vec2(v.x, u.y), lod, side)) + b.y * (a.x * pigment(vec2(u.x, v.y), lod, side) + b.x * pigment(v, lod, side));
+  return max(c.r, c.g * 0.20);
+}
+// a blood vessel: the line where a slow wandering field crosses its middle
+float vessel(vec2 p, float scale, float width, float seed) {
+  p += 0.10 * vec2(noise(p * 3.0 + seed), noise(p * 3.0 + seed + 9.0));
+  float shown = smoothstep(0.38, 0.80, noise(p * scale * 0.8 + seed + 21.0));
+  if (shown <= 0.0) return 0.0;
+  float a = noise(p * scale + seed), e = 0.01, s = length(vec2(noise((p + vec2(e, 0)) * scale + seed) - a, noise((p + vec2(0, e)) * scale + seed) - a)) / e;
+  float d = abs(a - 0.5) / max(s, 0.25 * scale);
+  width *= 0.55 + 0.9 * noise(p * 2.2 + seed + 40.0);
+  return exp(-d * d / (width * width)) * shown;
+}
+// the pebble is every point where this comes to 1. It only ever curves outward, which makes rays easy to land on it
+float body(vec3 x, out vec3 up) {
+  const float N = ${BOX.toFixed(3)};
+  vec2 e = x.xy / uBody.xy; float r = length(e) + 1e-5, z = abs(x.z) / uBody.z + 1e-5, m = pow(r, N) + pow(z, N);
+  up = vec3(pow(r, N - 2.0) * e / uBody.xy, pow(z, N - 1.0) * (x.z < 0.0 ? -1.0 : 1.0) / uBody.z) * pow(m, 1.0 / N - 1.0);
+  return pow(m, 1.0 / N);
+}
+// unroll the skin: from a point on the pebble to a place on that face's flat map
+vec2 unroll(vec3 x, float side) {
+  float r = length(x.xy) + 1e-5, drop = uBody.z - (side < 0.5 ? x.z : -x.z); drop = 0.5 * (drop + sqrt(drop * drop + 0.0012));   // a bulge does not pinch the map
+ 
+  const float K = ${EYE_SCALE.toFixed(4)}; float b = min(r / K, 0.5); if (side < 0.5) drop += (0.6 * asin(b / 0.6) - b) * 1.25 * K;             // more skin where it is stretched over the ball
+  vec2 p = x.xy / r * (r + 0.80 * drop);
+  return side < 0.5 ? p : vec2(-p.x, p.y);
+}
+vec2 slid = vec2(0);                       // how far the lids have carried the skin
+struct Flesh { vec3 c, soft, n; float load, z, z2, loose, vein; };
+Flesh flesh(vec3 X, vec3 N, float side, vec3 eye, vec3 L, float grain) {
+  vec2 P = unroll(X, side), p;
+  const float D = 0.004;                  // which way each direction on the map runs in space
+  vec2 jx = (unroll(X + vec3(D, 0, 0), side) - P) / D, jy = (unroll(X + vec3(0, D, 0), side) - P) / D, jz = (unroll(X + vec3(0, 0, D), side) - P) / D;
+  mat3x2 J = mat3x2(jx, jy, jz);
+  P += slid; p = P;
+  float held = (abs(side - uSide) < 0.5 ? 1.0 : 0.0) * smoothstep(1.55, 1.15, length(P));
+  vec3 u = vec3(0), ux = vec3(0), uy = vec3(0);
+  if (held > 0.0) {
+    u = sheet(p) * held; p = P - u.xy; u = sheet(p) * held; p = P - u.xy;
+    const float E = 0.012;
+    ux = (sheet(p + vec2(E, 0)) - sheet(p - vec2(E, 0))) / (2.0 * E) * held; uy = (sheet(p + vec2(0, E)) - sheet(p - vec2(0, E))) / (2.0 * E) * held;
+  }
+  vec2 k = p + side * vec2(37.0, 19.0);
+  vec2 slope = vec2(ux.z, uy.z) + 0.10 * (vec2(noise(k * 1.3), noise(k * 1.3 + 30.0)) - 0.5) + 0.13 * (vec2(noise(k * 3.1 + 70.0), noise(k * 3.1 + 95.0)) - 0.5);
+
+  // surface: a net of fine creases, pulled open or bunched up with the skin
+  float loose = clamp(1.0 - 1.5 * (ux.x + uy.y), 0.3, 1.7);
+  mat2 turn = mat2(0.92, 0.39, -0.39, 0.92);
+  vec2 near = k / ${CLOSE.toFixed(2)};
+  float lod = log2(grain * 1024.0 * 2.8 / ${CLOSE.toFixed(2)});
+  vec4 pelt = textureLod(uPelt, near * vec2(2.5, 3.1) + 0.02 * sin(near.yx * 9.0), max(lod, 0.0)), pelt2 = textureLod(uPelt, turn * near * vec2(5.9, 4.7) + 0.37, max(lod + 0.9, 0.0));
+  vec2 grit = (vec2(noise(near * 230.0), noise(near * 230.0 + 77.0)) - 0.5) * smoothstep(1.6, 0.4, lod);
+  vec2 crease = ((pelt.xy - 0.5) * 0.7 + (pelt2.xy - 0.5) * 0.42 + grit * 0.16) * loose;
+  vec3 tilt = slope * J, rough = (slope + crease * 0.46) * J;
+  vec3 nSoft = normalize(N - (tilt - N * dot(tilt, N))), n = normalize(N - (rough - N * dot(rough, N)));
+
+  // look down into it: the ray bends at the surface, and a very little at each crease
+  vec3 in_ = refract(-eye, normalize(mix(nSoft, n, 0.16)), 1.0 / 1.40), sun = refract(-L, nSoft, 1.0 / 1.40);
+  vec2 go = J * (in_ / max(-dot(in_, N), 0.3) + N);              // sideways travel for each unit of depth
+  vec2 from = dot(sun, sun) < 0.1 ? vec2(0) : -(J * (sun / max(-dot(sun, N), 0.3) + N));
+
+  // bottom: fat and blood, a long way down, with the big veins crossing it
+  vec2 q = k + go * 0.30, r = k + go * 0.17, s = k + go * 0.075;
+  float pool = fbm(q * 1.6 + 3.0), press = clamp(-u.z * 11.0, 0.0, 1.0), swell = clamp(u.z * 14.0, 0.0, 1.0);
+  vec3 c = mix(vec3(0.70, 0.30, 0.20), vec3(0.56, 0.13, 0.10), smoothstep(0.25, 0.75, pool));
+  float vein = vessel(r, 1.05, 0.036, 4.0) + 0.60 * vessel(r + 3.0, 1.9, 0.020, 15.0);
+  float veinShade = vessel(r + from * 0.03, 1.05, 0.075, 4.0);
+  c = mix(c, vec3(0.17, 0.20, 0.24), min(vein, 1.0) * 0.55 * (1.0 - 0.8 * press));
+  c *= 1.0 - 0.16 * veinShade;
+
+  // milk between there and the ink, then the ink's own shadow falling on it
+  c = mix(c, vec3(0.86, 0.56, 0.39), vec3(0.44, 0.56, 0.60));
+  float blotch = fbm(s * 5.0 + 8.0), blood = (0.12 + 0.46 * smoothstep(0.35, 0.80, blotch) + 0.55 * swell + uFlush) * (1.0 - 0.9 * press);
+  c *= exp(-vec3(0.05, 0.38, 0.34) * blood);
+  float threads = vessel(s, 5.2, 0.0050, 31.0) + vessel(s + 7.0, 7.5, 0.0035, 52.0);
+  c *= 1.0 - vec3(0.01, 0.10, 0.08) * min(threads, 1.0) * (1.0 - press);
+  bool inked = side > 0.5 && ink(p + go * 0.09, 0.16, side) > 0.0008;                      // most of the skin has none
+  float dim = !inked ? 0.0 : 0.5 * (ink(p + go * 0.13 + from * 0.055, 0.05, side) + ink(p + go * 0.13 + from * 0.085, 0.09, side));
+  c *= 1.0 - vec3(0.30, 0.36, 0.34) * dim;
+
+  // the ink. Years have carried it down and outward, unevenly, and taken some of it away altogether
+  const float AGE = ${AGE.toFixed(2)};
+  vec2 creep = (vec2(noise(k * 21.0), noise(k * 21.0 + 60.0)) - 0.5) * 0.012 * AGE + (vec2(noise(k * 6.0 + 5.0), noise(k * 6.0 + 70.0)) - 0.5) * 0.012 * AGE;
+  float spread = mix(0.7, 1.5, noise(k * 3.3 + 12.0)) * AGE, thick = 0.0, load = 0.0;
+  if (inked) {
+  for (int i = 0; i < 4; i++) {
+    float f = (float(i) + 0.5) / 4.0, d = ${DEPTH.toFixed(4)} + ${THICK.toFixed(4)} * f;
+    float a = ink(p + creep * (0.6 + f) + go * d, 0.003 + spread * (0.005 + 0.042 * f * f), side);
+    thick += smoothstep(0.02, 0.98, a) * (1.30 - 0.6 * f) / 4.0;
+  }
+  float halo = ink(p + go * 0.12 + creep, 0.070 * AGE + 0.002, side);
+  vec2 lost = k + go * ${(DEPTH + 0.01).toFixed(4)};                             // pigment is missing at the ink's own depth, not on the surface
+  float patches = mix(1.0, 0.22 + 1.45 * fbm(lost * 3.4 + 2.0), AGE), flecks = noise(lost * 34.0) * 0.45 + noise(lost * 71.0) * 0.35 + noise(lost * 130.0) * 0.20;
+  patches *= 1.0 - AGE * (0.34 * smoothstep(0.30, 0.80, flecks) + 0.34 * smoothstep(0.48, 0.85, flecks) * smoothstep(0.40, 0.62, noise(lost * 7.0 + 80.0)));
+  load = (thick * patches + halo * 0.24 * AGE) * ${FADE.toFixed(2)};
+  }
+  vec3 through = exp(-load * vec3(3.50, 1.80, 1.36));                 // black goes blue-green as it ages
+  vec3 murk = c * through + vec3(0.012, 0.056, 0.082) * (1.0 - through);
+
+  // living skin over the ink: it scatters light back before the ink can take it, bluest first
+  float over = 1.0 + 0.35 * (fbm(k * 2.4 + 50.0) - 0.5) + 0.25 * press;
+  vec3 veil = 1.0 - exp(-vec3(0.17, 0.215, 0.25) * over);
+  c = mix(murk, vec3(0.88, 0.63, 0.49), veil);
+  // melanin, in the top layer and so over the ink too: broad drifts, freckles, and each little plate of skin its own shade
+  float brown = textureLod(uBrown, vec2(p.x / ${REACH.toFixed(2)} * 0.25 + 0.25 + 0.5 * side, p.y / ${REACH.toFixed(2)} * 0.5 + 0.5), 0.0).r * 2.0 - 0.2 + 0.22 * (pelt.z - 0.6);
+  c *= exp(-vec3(0.13, 0.27, 0.42) * max(0.34 + brown * ${MELANIN.toFixed(2)}, 0.0));
+  c = mix(c, c * vec3(1.12, 1.18, 1.10) + vec3(0.03, 0.03, 0.02), press * 0.8);
+  return Flesh(c, nSoft, n, load, pelt.z, pelt2.z, loose, min(vein, 1.0));
+}
+
+// ---- the eye's shape, as distances
+float smin(float a, float b, float k) { float h = max(k - abs(a - b), 0.0); return min(a, b) - h * h / (4.0 * k); }
+vec2 flat_(vec3 v, float len) { vec2 q = v.xy / len * R; q.y -= TIP * q.x; return q; }
+float gapAt(vec2 q) {                                             // below 0 between the lids
+  float x = clamp(q.x, -A, A), e = 0.01, su = (upper(x + e) - upper(x - e)) / (2.0 * e), sl = (lower(x + e) - lower(x - e)) / (2.0 * e);
+  float a = (q.y - upper(x)) / sqrt(1.0 + su * su), b = (lower(x) - q.y) / sqrt(1.0 + sl * sl);
+  return -smin(smin(-a, -b, 0.002 + 0.045 * clamp(uLid.x, 0.0, 1.0)), (A - abs(q.x)) * 0.6, 0.05);        // rounded where the lids meet
+}
+bool careful = false;                                             // small wrinkles only matter to the light
+float folds(vec2 q) {
+  const float FOLDS = ${FOLDS.toFixed(2)}; if (FOLDS <= 0.0) return 0.0;
+  float open = clamp(uLid.x, 0.0, 1.0), wide = 1.0 - q.x * q.x / 0.40, in_ = smoothstep(0.66, 0.40, abs(q.x));
+  float s = q.y - (0.115 + 0.235 * wide * (1.0 - 0.12 * q.x) - 0.045 * (1.0 - open));          // the fold the upper lid tucks under
+  float h = in_ * (mix(0.010, 0.036, open) * smoothstep(-0.012, 0.035, s) * exp(-max(s, 0.0) * max(s, 0.0) * 34.0) - mix(0.006, 0.020, open) * exp(-s * s / 0.00032));
+  float b = q.y + 0.120 + 0.165 * wide * (1.0 + 0.15 * q.x);                                  // the bag below
+  h += in_ * (0.011 * exp(-(b - 0.045) * (b - 0.045) / 0.0022) - 0.010 * exp(-b * b / 0.0005));
+  if (careful) {
+    float n = noise(q * 7.0), up = smoothstep(0.0, 0.05, q.y - upper(clamp(q.x, -A, A)));
+    float line = abs(fract((q.y - 0.18 * wide) * 17.0 + 1.6 * n + 0.8 * noise(q * vec2(3.0, 11.0))) - 0.5);
+    h -= in_ * (0.0019 + 0.0035 * uLid.z) * smoothstep(0.20, 0.0, line) * smoothstep(0.30, 0.65, noise(q * vec2(4.0, 15.0) + 9.0)) * (0.35 + 0.65 * up) * smoothstep(0.44, 0.30, abs(q.y));
+    vec2 c = q - vec2(A * 0.98, 0.0); float a = atan(c.y, c.x), l = length(c);                 // crow's feet
+    a += 0.5 * (noise(c * 6.0 + 3.0) - 0.5);
+    h -= (0.0018 + 0.006 * uLid.z) * smoothstep(0.20, 0.0, abs(fract(a * 2.7 + 0.2) - 0.5)) * smoothstep(0.02, 0.09, l) * smoothstep(0.16 + 0.16 * noise(vec2(floor(a * 2.7 + 0.2) * 5.3, 4.0)), 0.06, l) * smoothstep(1.25, 0.8, abs(a));
+  }
+  return h * FOLDS;
+}
+float skinAt(vec3 x) {
+  vec3 up; float d = body(x, up); d = (d - 1.0) / length(up);
+  if (x.z < 0.05) return d;
+  vec3 v = (x - uBall) / S; float len = length(v), k = 0.27 * S; vec2 q = flat_(v, len);
+  float s = (len - (R + T + swell(dot(v, uLook[2]) / len))) * S, h = max(k - abs(d - s), 0.0) * smoothstep(1.00, 0.92, length(v.xy));
+  d = min(d, s) - h * h * h / (6.0 * k * k);                      // melts into the pebble with no edge
+  if (d > 0.16) return d - 0.05;
+  d -= folds(q) * S;
+  return -smin(-d, gapAt(q) * S, 0.044 * S);
+}
+float ballAt(vec3 x) { vec3 v = (x - uBall) / S; return max(S * smin(length(v) - R, length(v - uLook[2] * (R - 0.183)) - 0.250, 0.035), 0.05 - x.z); }
+float nubAt(vec3 x) {                                             // the pink flesh in the inner corner
+  vec3 c = normalize(vec3(-A + 0.045, -0.050, 0.350)), v = (x - uBall) / S - c * (R - 0.004);
+  return (length(v / vec3(1.45, 1.0, 1.0)) - 0.034) * 0.8 * S;
+}
+float allAt(vec3 x) {                                             // tears gather where the ball meets the lower lid
+  vec3 v = (x - uBall) / S; float low = smoothstep(0.02, -0.06, v.y - TIP * v.x);
+  return smin(skinAt(x), smin(ballAt(x), nubAt(x), 0.02 * S), mix(0.005, 0.024, low) * S);
+}
+vec3 normalAt(vec3 x, float e) {
+  const vec2 k = vec2(1, -1); careful = true;
+  vec3 n = normalize(k.xyy * allAt(x + k.xyy * e) + k.yyx * allAt(x + k.yyx * e) + k.yxy * allAt(x + k.yxy * e) + k.xxx * allAt(x + k.xxx * e));
+  careful = false; return n;
+}
+float clearTo(vec3 x, vec3 d, float soft) {                       // how much of a light gets past the lids
+  float s = 1.0, t = 0.012 * S;
+  for (int i = 0; i < 12; i++) { float h = skinAt(x + d * t); s = min(s, 0.5 + 0.5 * h / (soft * t)); if (s < 0.0 || t > 0.5 * S) break; t += clamp(h, 0.010 * S, 0.07 * S); }
+  s = clamp(s, 0.0, 1.0); return s * s * (3.0 - 2.0 * s);
+}
+// what a wet surface sees: a big square lamp, the light behind, and the dim room
+vec3 studio(vec3 r, float blur) {
+  vec3 sx = normalize(cross(vec3(0, 1, 0), LAMP)), sy = cross(LAMP, sx); float f = dot(r, LAMP);
+  vec2 a = vec2(dot(r, sx), dot(r, sy)) / max(f, 0.01); a = abs(a) - vec2(0.12, 0.17);
+  float d = length(max(a, 0.0)) + min(max(a.x, a.y), 0.0) - 0.03;
+  vec3 c = vec3(1.0, 0.95, 0.88) * 34.0 * smoothstep(blur, -blur, d) * step(0.0, f);
+  c += vec3(1.0, 0.95, 0.90) * 0.9 * exp(-max(d, 0.0) * 5.0) * step(0.0, f);
+  c += vec3(1.0, 0.62, 0.40) * 11.0 * smoothstep(0.965 - blur * 0.2, 0.985, dot(r, normalize(vec3(0.80, 0.30, 0.15))));
+  c += mix(vec3(0.16, 0.05, 0.035), vec3(0.42, 0.44, 0.56), smoothstep(-0.3, 0.8, r.y));
+  return c;
+}
+vec3 iris(vec2 h, vec3 l, float lit) {                            // h: where on the iris, 1 is its rim. l: the lamp, in the eye's own axes
+  float rho = length(h), tall = uPupil, wide = 0.50 + 0.10 * tall;
+  // the pupil is a slot. fibres run out from it on every side
+  float bar = max(wide - tall, 0.0), cx = clamp(h.x, -bar, bar); vec2 off = h - vec2(cx, 0); float od = length(off); vec2 w = off / max(od, 1e-4);
+  float rag = 0.035 * (noise(h * 15.0 + 3.0) - 0.5) + 0.018 * (noise(h * 38.0) - 0.5);
+  rag += h.y > 0.0 ? 0.075 * smoothstep(0.35, 0.85, noise(vec2(h.x * 11.0, 2.0))) * smoothstep(0.46, 0.2, abs(h.x)) : 0.0;     // dark beads hang from its upper edge
+  float d = od - tall - rag, t = clamp(d / max(1.0 - tall, 0.2), 0.0, 1.0);
+  vec2 around = w * 9.0 + vec2(cx * 17.0, 0); float wob = 1.2 * noise(h * 5.0 + 60.0);
+  float fine = noise(around * 4.2 + wob + t * 1.5), mid = noise(around * 1.7 + wob * 1.6 + 20.0 + t * 1.1), hair = noise(around * 9.5 + wob + 45.0 + t * 2.0);
+  float fib = 0.42 * fine + 0.36 * mid + 0.22 * hair, ridge = 1.0 - abs(2.0 * fine - 1.0);
+  vec3 c = mix(vec3(0.98, 0.44, 0.050), vec3(0.66, 0.17, 0.012), smoothstep(0.10, 0.72, t + 0.35 * (mid - 0.5)));
+  c = mix(c, vec3(1.10, 0.68, 0.16), 0.70 * smoothstep(0.52, 0.80, fib) * smoothstep(1.0, 0.35, t));
+  c *= mix(0.36, 1.32, smoothstep(0.24, 0.72, fib)) * (0.80 + 0.35 * ridge);
+  c = mix(c, vec3(0.20, 0.070, 0.018), 0.55 * smoothstep(0.60, 0.85, noise(h * 9.0 + 31.0) * 0.7 + 0.45 * (fine - 0.3)) * smoothstep(0.05, 0.3, t));                  // rust
+  float frill = smoothstep(0.045, 0.0, abs(t - 0.24 - 0.10 * (mid - 0.5)));
+  c *= 1.0 + 0.35 * frill; c *= 1.0 - 0.30 * smoothstep(0.24, 0.12, t);
+  c *= mix(1.0, 0.07, smoothstep(0.72, 0.97, rho + 0.10 * (mid - 0.5)));                                                   // dark rim
+  // the dome gathers the lamp and drops it on the far side
+  vec2 away = -l.xy; float pool = smoothstep(0.15, 1.05, dot(h, away / max(length(away), 0.2)) * length(away) * 1.25 + 0.25) * smoothstep(1.02, 0.75, rho);
+  float relief = (noise((around + w.yx * 0.10) * 4.2 + wob + t * 1.5) - fine) * 1.6;
+  c *= (0.24 + 0.62 * max(l.z, 0.0) * (1.0 + relief) + 1.75 * pool) * lit + 0.10;
+  vec3 hole = vec3(0.004, 0.005, 0.007) + vec3(0.001, 0.006, 0.008) * smoothstep(0.7, 0.0, length(h - away * 0.3)) * lit;
+  c *= 1.0 - 0.75 * smoothstep(0.07, 0.0, d);
+  return mix(hole, c, smoothstep(-0.012, 0.014, d));
+}
+vec3 wetEye(vec3 X, vec3 N, vec3 eye, vec3 L, vec3 UP, float nub, float px) {
+  vec3 v = (X - uBall) / S, a = v * uLook; float len = length(v); vec2 q = flat_(v, len); vec3 n0 = v / len;
+  float lid = skinAt(X) / S, near = clamp(skinAt(X + n0 * 0.05 * S) / (0.05 * S), 0.0, 1.0), lit = clearTo(X + n0 * 0.004 * S, L, 0.30);
+  float roof = smoothstep(-0.005, 0.17, upper(clamp(q.x, -A, A)) - q.y), ao = mix(0.22, 1.0, roof) * mix(0.45, 1.0, near) * mix(0.55, 1.0, smoothstep(0.0, 0.05, q.y - lower(clamp(q.x, -A, A))));
+  float rim = length(a.xy) / 0.205;
+  // the white is not white
+  vec2 s = a.xy * 1.0; float corner = smoothstep(0.14, 0.44, abs(q.x));
+  vec3 c = mix(vec3(0.92, 0.82, 0.69), vec3(0.84, 0.50, 0.40), 0.75 * corner);
+  c = mix(c, vec3(0.70, 0.55, 0.30), 0.40 * smoothstep(0.40, 0.75, noise(s * 9.0 + 4.0)));
+  float red = vessel(s * vec2(0.75, 1.5) + 2.0, 5.0, 0.0065, 3.0) + 0.8 * vessel(s * vec2(0.8, 1.7) + 9.0, 9.0, 0.0040, 17.0) + 0.6 * vessel(s * vec2(0.9, 1.8) + 5.0, 16.0, 0.0026, 27.0) + 0.7 * vessel(s * vec2(0.7, 1.4) + 13.0, 11.0, 0.0034, 38.0);
+  float raw = smoothstep(0.055, 0.0, lid); c = mix(c, vec3(0.74, 0.27, 0.21), raw * 0.55);               // red where the lids rub it
+  c = mix(c, vec3(0.52, 0.075, 0.050), min(red, 1.0) * mix(0.55, 0.95, corner));
+  c = mix(c, vec3(0.20, 0.095, 0.045), 0.75 * smoothstep(1.32, 1.0, rim + 0.40 * (fbm(s * 13.0) - 0.45)));                // pigment has crept out from the iris
+  vec3 day = max((vec3(dot(n0, L)) + vec3(0.40, 0.22, 0.16)) / vec3(1.40, 1.22, 1.16), 0.0) * vec3(1.05, 0.98, 0.90) * mix(vec3(0.16, 0.055, 0.045), vec3(1), lit);
+  c *= day * mix(vec3(0.62, 0.42, 0.38), vec3(1), ao) + vec3(0.050, 0.042, 0.045) * ao;
+  // under the dome: bend the look at the surface and see where it lands on the iris, well below
+  if (rim < 1.12) {
+    vec3 in_ = refract(-eye, N, 1.0 / 1.36) * uLook; float t = (sqrt(R * R - 0.042) - 0.032 - a.z) / min(in_.z, -0.15);
+    vec2 h = (a.xy + in_.xy * t) / 0.205;
+    vec3 i = iris(h, L * uLook, mix(0.10, 1.0, lit)) * mix(0.34, 1.0, ao);
+    i = mix(i, vec3(0.025, 0.012, 0.008), smoothstep(0.96, 1.06, length(h)));
+    c = mix(i, c, smoothstep(0.93, 1.09, rim + 0.05 * (noise(s * 40.0) - 0.5)));
+  }
+  if (nub > 0.0) {
+    float bump = noise(X.xy * 90.0) * 0.5 + noise(X.xy * 47.0) * 0.5;
+    c = mix(c, vec3(0.66, 0.23, 0.19) * (0.65 + 0.6 * bump) * (day * mix(0.5, 1.0, ao) + 0.06), nub);
+    N = normalize(N + 0.35 * nub * (vec3(noise(X.xy * 80.0), noise(X.xy * 80.0 + 40.0), 0.5) - 0.5));
+  }
+  // tears
+  N = normalize(N + 0.010 * (vec3(noise(q * 26.0), noise(q * 26.0 + 50.0), 0.5) - 0.5));
+  vec3 r = reflect(-eye, N); float nv = clamp(dot(N, eye), 0.0, 1.0), F = 0.028 + 0.972 * pow(1.0 - nv, 5.0);
+  float seen = clearTo(X + n0 * 0.004 * S, r, 0.16);
+  float dome = smoothstep(1.16, 0.98, rim); vec3 see = studio(uTurn * r, mix(0.13, 0.022, max(dome, 0.6 * smoothstep(0.03, 0.005, lid))));   // the white is wet, but less of a mirror
+  c += see * F * mix(0.05, 1.0, seen) * mix(0.62, 1.0, max(dome, 0.3 * smoothstep(0.03, 0.005, lid)));
+  return c;
+}
+vec3 room(vec2 P, float far) {
+  vec2 a = P - vec2(0.30, 0.42), b = (P - vec2(uSeat.x, -1.10)) / vec2(1.25, 0.15);
+  vec3 c = vec3(0.012, 0.007, 0.010) + vec3(0.075, 0.034, 0.030) * exp(-dot(a, a) * 0.80);
+  float ground = smoothstep(-0.80, -1.12, P.y);
+  c += vec3(0.075, 0.030, 0.024) * ground * exp(-P.x * P.x * 0.35);
+  c *= 1.0 - 0.80 * exp(-dot(b, b)) * ground;                    // its shadow
+  return c + vec3(0.050, 0.010, 0.005) * ${GLOW.toFixed(2)} * exp(-max(far, 0.0) * 9.0) * (0.35 + 0.65 * smoothstep(-0.8, 1.2, dot(P, vec2(0.58, 0.81))));
+}
+void main() {
+  const float AWAY = 5.0;
+  vec2 P = (vUv * 2.0 - 1.0) * uHalf;
+  vec3 O = (vec3(0, 0, AWAY) - uSeat) * uTurn, d = normalize(vec3(P, -AWAY)) * uTurn, up;
+  // the ray's nearest approach to the middle of the pebble, then the skin on this side of it
+  float a = AWAY - 1.7, b = AWAY + 1.7;
+  for (int i = 0; i < 13; i++) { float m = (a + b) * 0.5; body(O + d * m, up); if (dot(up, d) < 0.0) a = m; else b = m; }
+  float mid = (a + b) * 0.5, least = body(O + d * mid, up), px = uPx, cover = clamp(0.5 - (least - 1.0) / (length(up) * px), 0.0, 1.0);
+  vec3 back = room(P, least - 1.0), c = back;
+  // the front bulges over the ball, so near it the ray is walked in by hand
+  const float REACHED = min(1.02, 1.02 * S + 0.10);
+  float real = 0.0, tE = 0.0, hb = dot(O - vec3(0, 0, 0.25), d), hc = dot(O - vec3(0, 0, 0.25), O - vec3(0, 0, 0.25)) - REACHED * REACHED, disc = hb * hb - hc;
+  if (disc > 0.0) {
+    float t = -hb - sqrt(disc), end = -hb + sqrt(disc), best = 1e3, tb = t;
+    if (cover >= 1.0) end = min(end, mid);
+    for (int i = 0; i < 90; i++) {
+      float g = allAt(O + d * t); if (i == 0 && g < px) break;      // the skin is outside this neighbourhood
+      if (g < best) { best = g; tb = t; }
+      if (g < px * (0.3 + 0.0006 * float(i * i))) { real = 1.0; tE = t; break; }
+      t += g * 0.88; if (t > end) break;
+    }
+    if (real < 0.5 && best < px * 0.6 && cover < 1.0) { real = clamp(0.6 - best / px, 0.0, 1.0); tE = tb; if (real <= cover) real = 0.0; }
+    if ((O + d * tE).z < 0.05) real = 0.0;
+  }
+  gl_FragDepth = 1.0;
+  cover = max(cover, real);
+  if (cover > 0.0) {
+    float t = AWAY - 1.7;
+    for (int i = 0; i < 9; i++) { float g = body(O + d * t, up); t = min(t + (g - 1.0) / max(-dot(up, d), 1e-3), mid); }
+    if (real > 0.0) t = tE;
+    gl_FragDepth = cover > 0.5 ? clamp((t - 3.0) / 4.0, 0.0, 1.0) : 1.0;
+    vec3 X = O + d * t; body(X, up);
+    float wet = 0.0, nub = 0.0, rimmed = 0.0, about = 0.0, lit = 1.0, ao = 1.0; vec3 N = normalize(up);
+    if (real > 0.0) {
+      N = normalAt(X, max(0.0016, px * 0.8));
+      vec3 v = (X - uBall) / S; float len = length(v); vec2 q = flat_(v, len);
+      float ds = skinAt(X), db = ballAt(X), dn = nubAt(X), g = gapAt(q);
+      wet = smoothstep(-0.0015, 0.0015, ds - min(db, dn)); nub = smoothstep(0.004, -0.004, dn - db);
+      rimmed = smoothstep(0.022, -0.002, g) * smoothstep(1.02, 0.62, (len - R) / T); about = exp(-max(g, 0.0) * 9.0) * smoothstep(0.85, 0.55, length(X.xy) / S);
+      float drag = q.y > shut(clamp(q.x, -A, A)) ? upper(clamp(q.x, -A, A)) : lower(clamp(q.x, -A, A));
+      slid.y = -(drag - shut(clamp(q.x, -A, A))) * smoothstep(0.24, 0.0, abs(q.y - drag)) * smoothstep(0.62, 0.40, abs(q.x)) * S;
+    }
+    vec3 eye = -d, L = LAMP * uTurn, B = BEHIND * uTurn, UP = vec3(0, 1, 0) * uTurn;
+    float turned = clamp(dot(N, eye), 0.0, 1.0), grain = px / sqrt(max(turned, 0.06));
+    if (wet > 0.0) c = wetEye(X, N, eye, L, UP, nub, px);
+    if (wet < 1.0) {
+    vec3 under = c;
+    if (real > 0.0) {
+      lit = dot(N, L) > -0.35 ? clearTo(X + N * 0.012 * S, L, 0.34) * smoothstep(-0.35, 0.10, dot(N, L)) : 0.0;
+      ao = clamp(0.5 * skinAt(X + N * 0.03 * S) / (0.03 * S) + 0.5 * skinAt(X + N * 0.09 * S) / (0.09 * S), 0.0, 1.0);
+      body(X, up); float part = smoothstep(0.86, 0.66, length(X.xy) / S);       // only the eye casts these: the pebble's own dark side is lit below
+      lit = mix(1.0, lit, part * smoothstep(0.05, 0.35, dot(normalize(up), L))); ao = mix(1.0, ao, part);
+    }
+    // each face has its own map of the skin; they are blended into one another round the rim
+    float w = smoothstep(0.07, -0.07, X.z + 0.05 * (noise(X.xy * 9.0 + 50.0) - 0.5));
+    Flesh f = flesh(X, N, w < 0.5 ? 0.0 : 1.0, eye, L, grain);
+    if (w > 0.002 && w < 0.998) {
+      Flesh g = flesh(X, N, w < 0.5 ? 1.0 : 0.0, eye, L, grain); float m = w < 0.5 ? w : 1.0 - w;
+      f = Flesh(mix(f.c, g.c, m), normalize(mix(f.soft, g.soft, m)), normalize(mix(f.n, g.n, m)), mix(f.load, g.load, m), mix(f.z, g.z, m), mix(f.z2, g.z2, m), mix(f.loose, g.loose, m), mix(f.vein, g.vein, m));
+    }
+    c = f.c;
+    c *= mix(vec3(1), vec3(0.80, 0.52, 0.50), about * 0.62);            // thin, bruised skin round the eye
+    c = mix(c, vec3(0.78, 0.33, 0.27) * (0.85 + 0.3 * f.z2), rimmed * 0.88);
+    // light spreads sideways in flesh, red furthest: so red sees the smoothest skin and creeps round into the shade
+    vec3 wrap = vec3(0.46, 0.17, 0.10);
+    vec3 facing = vec3(dot(f.soft, L), dot(normalize(mix(f.soft, f.n, 0.45)), L), dot(normalize(mix(f.soft, f.n, 0.65)), L));
+    float sky = 0.5 + 0.5 * dot(f.n, UP);
+    vec3 day = max((facing + wrap) / (1.0 + wrap), 0.0) * vec3(1.22, 1.14, 1.06) * mix(vec3(0.20, 0.075, 0.055), vec3(1), lit) + mix(vec3(0.030, 0.014, 0.014), vec3(0.050, 0.048, 0.062), sky);
+    c *= day * mix(vec3(0.50, 0.30, 0.27), vec3(1), ao);
+    float crack = min(f.loose, 1.0) * 0.85 * (1.0 - rimmed);
+    c *= mix(vec3(1), vec3(0.95, 0.86, 0.83) + vec3(0.07, 0.17, 0.20) * f.z, crack) * (0.97 + 0.05 * f.z2);
+
+    // the lamp behind: how much flesh is there between here and the light?
+    float far = 3.2; vec3 S = X / max(body(X, up), 1.0) - normalize(up) * 0.012;
+    for (int i = 0; i < 7; i++) { vec3 v; float g = body(S + B * far, v); far -= (g - 1.0) / max(dot(v, B), 0.05); }
+    far = max(far, 0.0);
+    vec3 leak = vec3(1.10, 0.27, 0.11) * exp(-far * vec3(4.2, 9.0, 13.0)) + vec3(0.085, 0.006, 0.002) * exp(-far * 1.4);
+    leak *= (1.0 - 0.45 * f.vein) * exp(-f.load * vec3(1.0, 0.8, 0.7)) * mix(0.82, 1.06, f.z);
+    c += leak * 0.62 * ${GLOW.toFixed(2)};
+
+    // a dry sheen, broken up by the creases, over the top of everything
+    vec3 h = normalize(L + eye); float nh = max(dot(f.n, h), 0.0), sheen = 0.55 + 0.45 * f.z, nv = clamp(dot(f.n, eye), 0.0, 1.0);
+    c += lit * vec3(1.0, 0.96, 0.92) * (pow(nh, 9.0) * 0.055 + pow(nh, 38.0) * 0.24 * sheen + pow(nh, 90.0) * 0.55 * about * sheen);
+    c += vec3(1.0, 0.72, 0.52) * pow(max(dot(f.n, normalize(B + eye * 0.9)), 0.0), 12.0) * 0.30 * sheen * smoothstep(-0.1, 0.5, dot(N, B));
+    c += vec3(0.55, 0.62, 0.75) * pow(max(dot(f.n, normalize(normalize(vec3(-0.80, -0.50, 0.25)) * uTurn + eye)), 0.0), 20.0) * 0.045 * sheen;
+    c += pow(1.0 - nv, 4.0) * mix(vec3(0.10, 0.035, 0.03), vec3(0.30, 0.20, 0.17), sky) * 0.5;
+    if (rimmed > 0.0) { vec3 m = normalize(mix(N, f.n, 0.25)), r = reflect(-eye, m); c += studio(uTurn * r, 0.16) * (0.022 + 0.5 * pow(1.0 - clamp(dot(m, eye), 0.0, 1.0), 5.0)) * rimmed * mix(0.15, 1.0, lit); }
+    c = mix(c, under, wet);
+    }
+    c = mix(back, c, cover);
+  }
+  c = c * (1.0 + c * 0.12) / (1.0 + c * 0.40);
+  c = pow(max(c, 0.0), vec3(1.0 / 2.2));
+  o = vec4(c + (hash(gl_FragCoord.xy) - 0.5) / 200.0, 1);
+}`;
+
+// a few short, uneven lashes. aLash: where along the lid, upper or lower, length, a random number
+const LASH_VS = `#version 300 es
+precision highp float;
+layout(location=1) in vec4 aLash;
+layout(location=2) in vec2 aOn;           // how far along the hair, which edge
+uniform mat3 uTurn; uniform vec3 uSeat; uniform vec2 uHalf; uniform float uPx;
+out vec3 vHair;
+${LIDS}
+vec3 at(float s) {
+  float x = aLash.x, top = aLash.y, y = (top > 0.5 ? upper(x) + 0.004 : lower(x) - 0.005) + TIP * x, z = sqrt(R * R - x * x - y * y);
+  vec3 n = vec3(x, y, z) / R, root = uBall + S * n * (R + T * 0.86 + swell(dot(n, uLook[2])));
+  float open = clamp(uLid.x, 0.0, 1.0), rise = top > 0.5 ? mix(-0.75, 1.05, open) : -0.85, w = fract(aLash.w * 7.31) - 0.5;
+  vec3 side = vec3(x * 1.15 + w * 0.75, 0, 0);
+  return root + S * aLash.z * (n * (s * 0.85 - 0.25 * s * s) + side * (0.4 * s + 0.6 * s * s) + vec3(0, 1, 0) * rise * (0.10 * s + 0.75 * s * s));
+}
+vec3 see(vec3 b) { vec3 p = uTurn * b + uSeat; return vec3(p.xy * 5.0 / (5.0 - p.z), length(p - vec3(0, 0, 5))); }
+void main() {
+  vec3 a = see(at(aOn.x)), b = see(at(aOn.x + 0.04)); vec2 t = normalize(b.xy - a.xy + 1e-5);
+  float w = 0.0036 * (0.75 + 0.5 * aLash.w) * (1.0 - 0.93 * aOn.x * aOn.x), wide = max(w, uPx * 0.6) + uPx;
+  a.xy += vec2(-t.y, t.x) * aOn.y * wide;
+  vHair = vec3(aOn.y * wide / uPx, w / uPx, aOn.x);
+  gl_Position = vec4(a.xy / uHalf, ((a.z - 0.030 - 3.0) / 4.0) * 2.0 - 1.0, 1);
+}`;
+const LASH_FS = `#version 300 es
+precision highp float;
+in vec3 vHair; out vec4 o;
+void main() {
+  float a = clamp(vHair.y + 0.5 - abs(vHair.x), 0.0, 1.0) * min(vHair.y * 1.6, 1.0) * smoothstep(1.0, 0.8, vHair.z);
+  float side = vHair.x / max(vHair.y, 0.5);
+  vec3 c = mix(vec3(0.085, 0.040, 0.034), vec3(0.30, 0.17, 0.12), vHair.z * 0.7) + vec3(0.30, 0.22, 0.17) * smoothstep(0.5, 0.0, abs(side + 0.35)) * smoothstep(0.1, 0.5, vHair.z) * 0.6;
+  o = vec4(c, a * 0.95);
+}`;
+
+function program(vs, fs) {
+  const p = gl.createProgram();
+  for (const [type, src] of [[gl.VERTEX_SHADER, vs], [gl.FRAGMENT_SHADER, fs]]) {
+    const s = gl.createShader(type);
+    gl.shaderSource(s, src); gl.compileShader(s);
+    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS) && !gl.isContextLost()) throw new Error(gl.getShaderInfoLog(s));
+    gl.attachShader(p, s);
+  }
+  gl.linkProgram(p);
+  if (!gl.getProgramParameter(p, gl.LINK_STATUS) && !gl.isContextLost()) throw new Error(gl.getProgramInfoLog(p));
+  const u = {};
+  for (let i = gl.getProgramParameter(p, gl.ACTIVE_UNIFORMS); i-- > 0;) {
+    const n = gl.getActiveUniform(p, i).name;
+    u[n.replace('[0]', '')] = gl.getUniformLocation(p, n);
+  }
+  return { p, u };
+}
+
+// ---------------------------------------------------------------- sound, all made from scratch
+let ac = null, bus, hiss, muted = false;
+function wakeAudio() {
+  if (!ac) {
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) return;
+    ac = new AC();
+    bus = ac.createGain(); bus.gain.value = muted ? 0 : 0.55;
+    const squash = ac.createDynamicsCompressor();
+    bus.connect(squash); squash.connect(ac.destination);
+    hiss = ac.createBuffer(1, ac.sampleRate, ac.sampleRate);
+    const d = hiss.getChannelData(0);
+    for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1;
+  }
+  if (ac.state !== 'running') ac.resume();
+}
+function envelope(vol, attack, len, at) {
+  const g = ac.createGain();
+  g.gain.setValueAtTime(0.0001, at);
+  g.gain.exponentialRampToValueAtTime(vol, at + attack);
+  g.gain.exponentialRampToValueAtTime(0.0001, at + len);
+  g.connect(bus);
+  return g;
+}
+function tone(from, to, len, vol, type = 'sine', delay = 0, low = 0) {
+  if (!ac || muted) return;
+  const t = ac.currentTime + delay, o = ac.createOscillator();
+  o.type = type; o.frequency.setValueAtTime(from, t); o.frequency.exponentialRampToValueAtTime(to, t + len);
+  let out = o;
+  if (low) { out = ac.createBiquadFilter(); out.type = 'lowpass'; out.frequency.value = low; out.Q.value = 6; o.connect(out); }
+  out.connect(envelope(vol, 0.005, len, t));
+  o.start(t); o.stop(t + len + 0.05);
+}
+function noise(type, from, to, q, len, vol, delay = 0) {
+  if (!ac || muted) return;
+  const t = ac.currentTime + delay, s = ac.createBufferSource(), f = ac.createBiquadFilter();
+  s.buffer = hiss; s.loop = true;
+  f.type = type; f.Q.value = q; f.frequency.setValueAtTime(from, t); f.frequency.exponentialRampToValueAtTime(to, t + len);
+  s.connect(f); f.connect(envelope(vol, 0.004, len, t));
+  s.start(t, Math.random() * 0.8); s.stop(t + len + 0.05);
+}
+const say = {
+  loosen() { noise('lowpass', 700, 130, 2, 1.3, 0.40); tone(150, 62, 1.1, 0.16); for (let i = 0; i < 5; i++) { const f = between(180, 420); tone(f, f * 1.7, 0.07, 0.05, 'sine', 0.15 + i * 0.17 + between(0, 0.1)); } },
+  settle(on) { const at = REFORM * 0.42; noise('bandpass', 180, on ? 620 : 300, 2.5, 1.3, 0.30, at); tone(on ? 98 : 131, on ? 131 : 98, 1.2, 0.14, 'triangle', at); },
+  glance() { noise('lowpass', 320, 150, 2, 0.6, 0.12); },
+  turn() { noise('lowpass', 180, 620, 1.2, 0.42, 0.34); noise('lowpass', 520, 110, 1.2, 0.5, 0.26, 0.28); tone(92, 58, 0.30, 0.34, 'sine', 0.40); },
+  blink() { noise('bandpass', 1500, 700, 5, 0.05, 0.035); },
+  shut() { noise('bandpass', 900, 260, 3, 0.12, 0.22); tone(170, 70, 0.16, 0.16); },
+  wake() { noise('bandpass', 380, 1300, 6, 0.55, 0.09); for (let i = 0; i < 3; i++) tone(between(500, 900), between(900, 1500), 0.03, 0.025, 'sine', 0.15 + i * 0.12); },
+  purr() { for (let i = 0; i < 9; i++) tone(74, 52, 0.07, 0.10, 'triangle', i * 0.062, 260); },
+  press() { noise('bandpass', 420, 260, 7, 0.09, 0.3); },
+};
+
+// ---------------------------------------------------------------- the drawing. y is down; the eye is about 1 across from its middle
+// it is on the back. The front has a real eye, and one of the two is always open
+const face = on => ({ on, gx: 0, gy: 0, stir: { x: 0, y: 0, r: 9, t: 9, len: 1, on: false, redraw: true, snap: true }, want: null, tanks: [], tank: 0, stained: 0 });
+const faces = [{ on: true }, face(false)], tattoo = faces[1], EYE = 0.60, EYE_Y = -0.01;
+const gaze = { x: 0, y: 0, tx: 0, ty: 0, idle: 9, still: 0, next: 5 };
+const INK = 1024;
+const pen = document.createElement('canvas').getContext('2d', { willReadFrequently: false });
+pen.canvas.width = pen.canvas.height = INK;
+
+function put(x, y, turn, sx, sy, fn) { pen.save(); pen.translate(x, y); pen.rotate(turn); pen.scale(sx, sy); fn(); pen.restore(); }
+// lay a shape over what is there, keeping a clear channel of skin round it
+function lay(path, gap = GAP) {
+  if (gap) { pen.globalCompositeOperation = 'destination-out'; pen.lineWidth = gap * 2; pen.stroke(path); }
+  pen.globalCompositeOperation = 'source-over'; pen.fill(path);
+}
+function clear(path) { pen.globalCompositeOperation = 'destination-out'; pen.fill(path); }
+// a blade: a curve that swells from nothing and runs out to a point. fat: how thick; belly: where along it is thickest
+function blade(at, fat, belly = 0.4) {
+  const N = 40, p = new Path2D(), a = [], b = [];
+  const k = Math.log(0.5) / Math.log(belly);
+  for (let i = 0; i <= N; i++) {
+    const t = i / N, [x, y] = at(t), [x0, y0] = at(Math.max(0, t - 0.01)), [x1, y1] = at(Math.min(1, t + 0.01));
+    const l = Math.hypot(x1 - x0, y1 - y0) || 1, w = fat * Math.sin(Math.PI * t ** k) ** 0.85 / 2, nx = (y0 - y1) / l * w, ny = (x1 - x0) / l * w;
+    a.push([x + nx, y + ny]); b.unshift([x - nx, y - ny]);
+  }
+  a.concat(b).forEach(([x, y], i) => p[i ? 'lineTo' : 'moveTo'](x, y)); p.closePath(); return p;
+}
+const curve = (x0, y0, x1, y1, x2, y2, x3, y3) => t => { const s = 1 - t, a = s * s * s, b = 3 * s * s * t, c = 3 * s * t * t, d = t * t * t; return [a * x0 + b * x1 + c * x2 + d * x3, a * y0 + b * y1 + c * y2 + d * y3]; };
+const poly = (...v) => { const p = new Path2D(); for (let i = 0; i < v.length; i += 2) p[i ? 'lineTo' : 'moveTo'](v[i], v[i + 1]); p.closePath(); return p; };
+
+// open: two scythes for lids, thorns for lashes
+const LASHES = [[-0.40, -0.36, -0.74, -0.96, 0.27], [0.02, -0.48, 0.02, -1.24, 0.30], [0.44, -0.36, 0.82, -0.94, 0.27]];
+function drawOpen(eye) {
+  put(eye.gx * 0.20, eye.gy * 0.07, 0, 0.92, 0.92, () => {
+    const ring = new Path2D(); ring.arc(0, 0, 0.37, 0, TAU); lay(ring, 0);
+    const hollow = new Path2D(); hollow.arc(0, 0, 0.225, 0, TAU); clear(hollow);
+    lay(poly(0, -0.23, 0.10, 0, 0, 0.23, -0.10, 0), 0);
+    for (let i = 0; i < 3; i++) put(0, 0, 0.35 + i * TAU / 3, 1, 1, () => clear(poly(0.18, -0.035, 0.40, -0.05, 0.40, 0.05, 0.18, 0.035)));
+  });
+  for (const [x0, y0, x1, y1, w] of LASHES) lay(blade(curve(x0, y0 - 0.14, x0, y0 - 0.28, x1 * 0.8, y1 + 0.08, x1, y1 - 0.12), w, 0.25), 0);
+  lay(blade(curve(-0.80, 0.26, -0.35, 0.68, 0.45, 0.70, 1.02, 0.12), 0.24, 0.52));
+  lay(blade(curve(-1.12, 0.32, -0.55, -0.75, 0.40, -0.93, 1.20, -0.24), 0.40, 0.46));
+  lay(blade(curve(0.10, 0.74, 0.40, 0.80, 0.72, 0.62, 0.86, 1.00), 0.22, 0.35), GAP * 0.8);
+  lay(blade(curve(-0.98, 0.42, -0.80, 0.54, -0.66, 0.74, -0.70, 1.06), 0.22, 0.35), GAP * 0.8);
+}
+// closed: one heavy lid sagging shut, its thorns hanging, and the fold above it
+const HANGING = [[-0.66, 0.30, -0.98, 0.78, 0.17], [-0.32, 0.46, -0.48, 1.04, 0.21], [0.06, 0.52, 0.08, 1.20, 0.24], [0.44, 0.45, 0.62, 1.02, 0.21], [0.78, 0.25, 1.08, 0.70, 0.17]];
+function drawClosed() {
+  for (const [x0, y0, x1, y1, w] of HANGING) lay(blade(curve(x0, y0, x0, y0 + 0.22, x1 * 0.94, y1 - 0.20, x1, y1), w, 0.28), 0);
+  lay(blade(curve(-1.18, -0.16, -0.62, 0.52, 0.52, 0.62, 1.22, -0.26), 0.38, 0.50));
+  lay(blade(curve(-0.92, -0.30, -0.42, -0.72, 0.42, -0.80, 0.98, -0.44), 0.20, 0.56));
+  lay(blade(curve(-0.46, -0.74, -0.10, -0.98, 0.32, -1.00, 0.66, -0.84), 0.11, 0.50), 0);
+}
+function drawArt(eye) {
+  pen.setTransform(1, 0, 0, 1, 0, 0); pen.globalCompositeOperation = 'source-over'; pen.clearRect(0, 0, INK, INK);
+  pen.fillStyle = pen.strokeStyle = '#fff'; pen.lineJoin = 'miter';
+  const s = INK / 2 / SPAN; pen.setTransform(s, 0, 0, s, INK / 2, INK / 2);
+  if (eye.on) drawOpen(eye); else drawClosed();
+}
+
+// ---------------------------------------------------------------- the skin
+let hx = 1.6, hy = 1, time = 0;
+const CELL = 0.06;
+let GW = 0, GH = 0, gx = 0, gy = 0, ux, uy, uz, vx, vy, vz, sheetData, rings = [];
+function near(x, y, size, fn) {
+  const R = size * 2.2;
+  const i0 = Math.max(1, Math.ceil((x - R + gx) / CELL)), i1 = Math.min(GW - 2, Math.floor((x + R + gx) / CELL));
+  const j0 = Math.max(1, Math.ceil((y - R + gy) / CELL)), j1 = Math.min(GH - 2, Math.floor((y + R + gy) / CELL));
+  for (let j = j0; j <= j1; j++) for (let i = i0; i <= i1; i++) {
+    const dx = i * CELL - gx - x, dy = j * CELL - gy - y;
+    fn(i + j * GW, Math.exp(-(dx * dx + dy * dy) / (size * size)), dx, dy);
+  }
+}
+const thump = (x, y, size, v) => near(x, y, size, (k, g) => { vz[k] += v * g; });
+function ring(x, y, power) { rings.push({ x, y, t: 0, power: power * RIPPLE }); if (rings.length > 6) rings.shift(); }
+
+// ---------------------------------------------------------------- the pebble: something with weight, turning on two axes
+const peb = { yaw: 0, pitch: 0, vyaw: 0, vpitch: 0, turns: 0, squash: 0, vs: 0, y: 0, m: [], size: [...SHAPE], sheet: 0 };
+const drag = { id: null, cx: 0, cy: 0, yaw: 0, pitch: 0 };
+const AWAY = 5, showing = () => peb.turns & 1;          // 0: front, 1: back
+function pose() {
+  const c = Math.cos(peb.yaw), s = Math.sin(peb.yaw), C = Math.cos(peb.pitch), S = Math.sin(peb.pitch);
+  peb.m = [c, S * s, -C * s, 0, C, S, s, -S * c, C * c];                    // column by column
+  const air = calm.matches ? 0 : 0.006 * Math.sin(lungs);
+  peb.size = [SHAPE[0] * (1 + 0.30 * peb.squash + air * 0.4), SHAPE[1] * (1 + 0.30 * peb.squash + air * 0.4), SHAPE[2] * (1 - peb.squash + air * 2)];
+}
+const toBody = ([x, y, z]) => { const m = peb.m; return [m[0] * x + m[1] * y + m[2] * z, m[3] * x + m[4] * y + m[5] * z, m[6] * x + m[7] * y + m[8] * z]; };
+function bodyAt(x, y, z) {                // as in the shader: 1 on the skin, and its slope
+  const [a, b, c] = peb.size, ex = x / a, ey = y / b, r = Math.hypot(ex, ey) + 1e-6, w = Math.abs(z) / c + 1e-6, m = r ** BOX + w ** BOX, k = m ** (1 / BOX - 1);
+  return [m ** (1 / BOX), r ** (BOX - 2) * ex / a * k, r ** (BOX - 2) * ey / b * k, w ** (BOX - 1) * Math.sign(z) / c * k];
+}
+function cast(clientX, clientY) {         // what is under the pointer: which face, and where on its map
+  const px = (clientX / innerWidth * 2 - 1) * hx, py = (1 - clientY / innerHeight * 2) * hy, l = Math.hypot(px, py, AWAY);
+  const o = toBody([0, -peb.y, AWAY]), d = toBody([px / l, py / l, -AWAY / l]), at = t => bodyAt(o[0] + d[0] * t, o[1] + d[1] * t, o[2] + d[2] * t);
+  const map = (x, y, z) => {
+    const side = z < 0 ? 1 : 0, r = Math.hypot(x, y) + 1e-6, b = Math.min(r / EYE_SCALE, 0.5), k = 1 + 0.80 * (Math.max(peb.size[2] - Math.abs(z), 0) + (side ? 0 : (0.6 * Math.asin(b / 0.6) - b) * 1.25 * EYE_SCALE)) / r;
+    return { side, x: x * k * (side ? -1 : 1), y: y * k };
+  };
+  // the ball stands proud of the pebble, so it may be met first
+  const q = ball(), oz = o[2] - q[2], hb = o[0] * d[0] + o[1] * d[1] + oz * d[2], disc = hb * hb - (o[0] * o[0] + o[1] * o[1] + oz * oz - (BALL + 0.06 * EYE_SCALE) ** 2), tb = -hb - Math.sqrt(Math.max(disc, 0));
+  if (disc > 0) { const x = o[0] + d[0] * tb, y = o[1] + d[1] * tb, z = o[2] + d[2] * tb; if (z > 0 && bodyAt(x, y, z)[0] > 1) return map(x, y, z); }
+  let t = AWAY - 1.7;
+  for (let i = 0; i < 12; i++) {
+    const [g, x, y, z] = at(t), fall = -(x * d[0] + y * d[1] + z * d[2]);
+    if (g < 1.0005) break;
+    if (fall <= 1e-3) return null;
+    t += (g - 1) / fall;
+  }
+  if (at(t)[0] > 1.01) return null;
+  return map(o[0] + d[0] * t, o[1] + d[1] * t, o[2] + d[2] * t);
+}
+// ---------------------------------------------------------------- the real eye
+// spot: the place in the room it is looking at. It holds on to that as the pebble turns, and changes its mind in jumps
+const orb = { spot: [0, 0, 5], ax: 0, ay: 0, look: [1, 0, 0, 0, 1, 0, 0, 0, 1], up: 0, low: 0, tight: 0, pupil: 0.2, wait: 0, next: 1, blink: 2, shutFor: 0, wary: 0, cosy: 0, wake: 0, sink: 0, vsink: 0 };
+const ball = () => [0, 0, peb.size[2] + BULGE - BALL - orb.sink];
+function angles(p) {                      // which way it would have to turn to see a place in the room
+  const b = ball(), [x, y, z] = toBody([p[0], p[1] - peb.y, p[2]]), dx = x - b[0], dy = y - b[1], dz = z - b[2];
+  let a = Math.atan2(dx, dz), e = Math.atan2(dy, Math.hypot(dx, dz)); const l = Math.hypot(a / 0.45, e / 0.27);
+  if (l > 1) { a /= l; e /= l; }          // as far as it will go
+  return [a, e, l];
+}
+function flinch(len) { if (orb.shutFor <= 0) say.shut(); orb.shutFor = Math.max(orb.shutFor, len); orb.wary = 1; }
+function blinkNow(len = 0.09) { if (orb.shutFor <= 0) { orb.shutFor = len; if (showing() === 0) say.blink(); } }
+function moveOrb(dt) {
+  const still = calm.matches, on = faces[0].on, watching = gaze.idle < 4;
+  orb.wait -= dt; orb.next -= dt; orb.blink -= dt; orb.shutFor -= dt;
+  orb.wary *= Math.exp(-dt * 0.9); orb.cosy *= Math.exp(-dt * 0.35);
+  const aim = watching ? [gaze.tx * hx, gaze.ty * hy, 3.0] : null;
+  if (aim && orb.wait < 0) {
+    const [a, e] = angles(aim), [a0, e0] = angles(orb.spot), off = Math.hypot(a - a0, e - e0);
+    if (off > 0.035) {                    // a jump, landing a touch short when it is a long one
+      const k = off > 0.25 ? 0.92 : 1; orb.spot = orb.spot.map((v, i) => mix(v, aim[i], k));
+      orb.wait = between(0.10, 0.26); if (off > 0.22 && Math.random() < 0.25) blinkNow();
+      orb.next = between(0.5, 1.4);
+    }
+  }
+  if (orb.next < 0) {
+    if (watching) { orb.spot = aim.map((v, i) => i < 2 ? v + between(-0.07, 0.07) : v); orb.next = between(0.5, 1.6); }
+    else if (!still) { orb.spot = Math.random() < 0.45 ? [0, 0, 5] : [between(-2.2, 2.2), between(-1.1, 1.1), 3]; orb.next = between(0.7, 2.8); }
+    else { orb.spot = [0, 0, 5]; orb.next = 2; }
+  }
+  let [a, e, l] = angles(orb.spot);
+  if (!on) { a = 0.36 * Math.sin(time * 0.7) * Math.sin(time * 0.23); e = 0.11 * Math.sin(time * 0.51); if (still) a = e = 0; }          // dreaming
+  const quick = 1 - Math.exp(-dt * (on ? 75 : 6));
+  orb.ax += (a - orb.ax) * quick; orb.ay += (e - orb.ay) * quick;
+  const ca = Math.cos(orb.ax), sa = Math.sin(orb.ax), ce = Math.cos(orb.ay), se = Math.sin(orb.ay), f = [sa * ce, se, ca * ce];
+  orb.look = [ca, 0, -sa, -sa * se, ce, -ca * se, ...f];
+  // the pupil: tight towards the lamp, wide for something close
+  const m = peb.m, dot = -0.560 * (m[0] * f[0] + m[3] * f[1] + m[6] * f[2]) + 0.600 * (m[1] * f[0] + m[4] * f[1] + m[7] * f[2]) + 0.571 * (m[2] * f[0] + m[5] * f[1] + m[8] * f[2]);
+  const close = watching ? smooth(1.0, 0.15, Math.hypot(gaze.tx * hx, gaze.ty * hy - peb.y)) : 0;
+  const wide = clamp((0.215 - 0.15 * smooth(0.30, 0.95, dot) + 0.10 * close + 0.10 * orb.wary + (still ? 0 : 0.012 * Math.sin(time * 1.9) * Math.sin(time * 0.7))) * PUPIL, 0.05, 0.44);
+  orb.pupil += (wide - orb.pupil) * (1 - Math.exp(-dt * (wide < orb.pupil ? 5 : 2.2)));
+  // blinks, unevenly, and sometimes two
+  if (on && orb.blink < 0) { blinkNow(); orb.blink = still ? 9 : Math.random() < 0.18 ? 0.32 : BLINK * between(0.45, 1.7); }
+  const poked = [...fingers.values()].some(p => p.down && p.eye && p.on && peb.sheet === 0);
+  if (poked) orb.shutFor = Math.max(orb.shutFor, 0.12);
+  const strain = smooth(1.0, 3.0, l);     // eyes wide, trying to keep you in sight
+  let up = on ? 0.90 + 0.16 * strain + 0.55 * orb.ay - 0.50 * smooth(0.1, 1, orb.cosy) - 0.16 * orb.wary : -0.03, low = on ? 0.88 + 0.18 * strain - 0.7 * orb.ay - 0.45 * smooth(0.1, 1, orb.cosy) - 0.35 * orb.wary : 0;
+  const closed = orb.shutFor > 0; if (closed) { up = -0.03; low = 0.10; }
+  orb.wake = Math.max(orb.wake - dt, 0);
+  const pace = up < orb.up ? (closed ? 38 : on ? 9 : 14) : orb.wake > 0 ? 2.2 : 15;
+  orb.up += (up - orb.up) * (1 - Math.exp(-dt * pace)); orb.low += (low - orb.low) * (1 - Math.exp(-dt * pace * 0.8));
+  // it gives when pressed, and draws back into its socket behind a shut lid
+  let push = 0; for (const p of fingers.values()) if (peb.sheet === 0) push += p.press * Math.exp(-(p.x * p.x + p.y * p.y) / (0.16 * EYE_SCALE));
+  const sink = (0.085 * Math.min(push, 1.2) + (closed || !on ? 0.022 : 0)) * EYE_SCALE;
+  orb.vsink += ((sink - orb.sink) * 420 - orb.vsink * (still ? 38 : 13)) * dt; orb.sink = clamp(orb.sink + orb.vsink * dt, -0.03, 0.12);
+  orb.tight += ((poked ? 1 : closed && orb.wary > 0.5 ? 0.8 : 0) - orb.tight) * (1 - Math.exp(-dt * 12));
+}
+// it minds how you come near: fast, and it flinches; slowly over the skin, and it likes it
+let lastMove = { x: 0, y: 0, t: 0, d: 9 };
+function approach(e, hit) {
+  const now = performance.now(), gone = Math.max(now - lastMove.t, 4), far = Math.hypot(e.clientX - lastMove.x, e.clientY - lastMove.y) * 2 * hy / innerHeight, speed = far / gone * 1000;
+  const d = hit && hit.side === 0 ? Math.hypot(hit.x / 1.25, hit.y) : 9;
+  if (faces[0].on && gone < 200) {
+    if (d < 0.42 * EYE_SCALE && lastMove.d >= 0.42 * EYE_SCALE && speed > 3.2 / Math.max(NERVES, 0.01)) flinch(between(0.25, 0.5));
+    else if (d > 0.36 * EYE_SCALE && d < 1.0 && speed < 3) { const was = orb.cosy; orb.cosy = Math.min(orb.cosy + far * 0.65, 1.2); if (was < 0.6 && orb.cosy >= 0.6) say.purr(); }
+  }
+  lastMove = { x: e.clientX, y: e.clientY, t: now, d };
+}
+function turnOver(way = 1) { peb.turns += way; peb.vyaw += way * 1.5; say.turn(); tellFace(); }
+function tellFace() { const n = showing(); $('kEye').setAttribute('aria-checked', faces[n].on); $('kEye').setAttribute('aria-label', n ? 'Tattooed eye on the back: open' : 'Eye on the front: open'); }
+function useSheet(side) { if (side === peb.sheet) return; peb.sheet = side; for (const a of [ux, uy, uz, vx, vy, vz]) a.fill(0); rings = []; }
+function movePebble(dt) {
+  const still = calm.matches, held = drag.id !== null;
+  let yaw = peb.turns * Math.PI + gaze.x * LEAN, pitch = -gaze.y * LEAN * 0.75, push = 0;
+  if (held) { yaw = drag.yaw; pitch = drag.pitch; }
+  for (const f of fingers.values()) if (f.on) { push += f.press; if (!held || f.far < 12) { yaw += f.x * 0.13 * f.press; pitch -= f.y * 0.13 * f.press; } }
+  const K = held ? 150 : still ? 60 : 26, C = held ? 19 : still ? 16 : 5.0;
+  peb.vyaw += ((yaw - peb.yaw) * K - peb.vyaw * C) * dt; peb.vpitch += ((pitch - peb.pitch) * K - peb.vpitch * C) * dt;
+  peb.yaw += peb.vyaw * dt; peb.pitch += peb.vpitch * dt;
+  peb.vs += ((0.075 * Math.min(push, 1.5) - peb.squash) * 210 - peb.vs * 9) * dt; peb.squash = clamp(peb.squash + peb.vs * dt, -0.15, 0.22);
+  peb.y = 0.07 + (still ? 0 : 0.016 * Math.sin(time * 0.9));
+  if (!held && ![...fingers.values()].some(f => f.down) && Math.abs(peb.yaw - peb.turns * Math.PI) < 0.9) useSheet(showing());
+  pose();
+}
+
+// ---------------------------------------------------------------- hands
+const fingers = new Map();
+const onEye = h => h && (h.side ? Math.hypot(h.x / 1.2, (h.y + EYE_Y) / 1.15) < EYE : Math.hypot(h.x / 0.56, h.y / 0.40) < EYE_SCALE);
+function place(e) {
+  gaze.tx = e.clientX / innerWidth * 2 - 1; gaze.ty = 1 - e.clientY / innerHeight * 2; gaze.idle = 0;
+  let f = fingers.get(e.pointerId);
+  if (!f || f.gone) { f = { x: 0, y: 0, tx: 0, ty: 0, vx: 0, vy: 0, press: 0, down: false, gone: false, on: false, far: 0 }; fingers.set(e.pointerId, f); }
+  f.nx = e.clientX; f.ny = e.clientY;
+  if (f.down) f.far = Math.max(f.far, Math.hypot(e.clientX - f.cx, e.clientY - f.cy));
+  return f;
+}
+let used = false;
+canvas.addEventListener('pointermove', e => {
+  const f = place(e);
+  if (drag.id === e.pointerId) {
+    const unit = 2 * hy / innerHeight * 1.15;
+    drag.yaw += (e.clientX - drag.cx) * unit; drag.pitch = clamp(drag.pitch + (e.clientY - drag.cy) * unit, -1.15, 1.15);
+    drag.cx = e.clientX; drag.cy = e.clientY;
+  }
+  const hit = cast(e.clientX, e.clientY); approach(e, hit);
+  canvas.style.cursor = f.down && f.far > 6 ? 'grabbing' : onEye(hit) ? 'pointer' : 'grab';
+});
+canvas.addEventListener('pointerdown', e => {
+  wakeAudio();
+  const f = place(e), hit = cast(e.clientX, e.clientY);
+  Object.assign(f, { down: true, far: 0, cx: e.clientX, cy: e.clientY, on: !!hit, eye: onEye(hit), press: 0 });
+  if (hit) { useSheet(hit.side); f.x = f.tx = hit.x; f.y = f.ty = hit.y; say.press(); }
+  if (drag.id === null) Object.assign(drag, { id: e.pointerId, cx: e.clientX, cy: e.clientY, yaw: peb.yaw, pitch: peb.pitch });
+  try { canvas.setPointerCapture(e.pointerId); } catch {}
+  if (!used) { used = true; setTimeout(() => hint.classList.add('gone'), 5000); }
+});
+function release(e, cancelled) {
+  const f = fingers.get(e.pointerId);
+  if (!f) return;
+  if (drag.id === e.pointerId) {
+    drag.id = null;
+    if (f.far >= 12) {                    // it settles on whichever face it was heading for
+      const was = peb.turns; peb.turns = Math.round((drag.yaw + clamp(peb.vyaw, -7, 7) * 0.24) / Math.PI);
+      if (was !== peb.turns) { say.turn(); tellFace(); }
+    }
+  }
+  if (f.down) {
+    f.down = false;
+    if (!cancelled && f.on) { if (f.eye && f.far < 12) toggle(peb.sheet, f.tx, f.ty); else ring(f.tx, f.ty, 0.35); }
+  }
+  if (e.pointerType !== 'mouse' || cancelled) f.gone = true;
+}
+canvas.addEventListener('pointerup', e => release(e, false));
+canvas.addEventListener('pointercancel', e => release(e, true));
+canvas.addEventListener('pointerleave', e => { const f = fingers.get(e.pointerId); if (f && !f.down) f.gone = true; });
+canvas.addEventListener('contextmenu', e => e.preventDefault());
+
+function moveFingers(dt) {
+  for (const [id, f] of fingers) {
+    if (f.down && f.on) { const h = cast(f.nx, f.ny); if (h && h.side === peb.sheet) { f.tx = h.x; f.ty = h.y; } }       // the skin turns under the finger
+    const ease = 1 - Math.exp(-dt * 30), mx = (f.tx - f.x) * ease, my = (f.ty - f.y) * ease;
+    f.x += mx; f.y += my; f.vx = mx / dt; f.vy = my / dt;
+    f.press += ((f.down && f.on ? 0.9 : 0) - f.press) * (1 - Math.exp(-dt * (f.down ? 14 : 9)));
+    if (f.gone && f.press < 0.001) { fingers.delete(id); continue; }
+    if (f.press > 0.001) near(f.x, f.y, 0.15, (k, g, dx, dy) => {
+      const w = g * f.press, h = 1 / (1 + w * 30 * dt);
+      vx[k] = (vx[k] + (f.vx * w * 36 - dx * w * 60) * dt) * h;
+      vy[k] = (vy[k] + (f.vy * w * 36 - dy * w * 60) * dt) * h;
+      vz[k] += (-0.085 - uz[k]) * 1300 * w * dt;
+    });
+  }
+}
+
+// ---------------------------------------------------------------- the tattoo. Nothing in it moves: the ink is let go, and sets somewhere else
+let flush = 0;
+function loosen(eye, x, y, r, len) { Object.assign(eye.stir, { x, y, r, len, t: 0, on: true, redraw: true }); }
+function toggle(side = showing(), x = 0, y = -EYE_Y) {       // as one closes, the other opens
+  for (const eye of faces) eye.on = !eye.on;
+  loosen(tattoo, 0, 0, 9, REFORM); tellFace();
+  if (side) { say.loosen(); say.settle(tattoo.on); }
+  if (faces[0].on) { orb.wake = 1.1; orb.shutFor = 0; orb.blink = 1.5; orb.wary = 0; if (!side) say.wake(); } else { orb.cosy = 0; if (!side) say.shut(); }
+  ring(x, y, 0.5); thump(x, y, 0.2, 0.4); peb.vs += 0.5;
+}
+function glance(eye) {                    // look towards the pointer, once it has stopped somewhere new
+  const x = clamp(gaze.tx * hx / 0.9, -1, 1), y = clamp(-gaze.ty * hy / 0.7, -1, 1);
+  if (Math.hypot(x - eye.gx, y - eye.gy) < 0.45) return;
+  loosen(eye, (eye.gx + x) * 0.10, -(eye.gy + y) * 0.035, 0.74, GLANCE);
+  eye.gx = x; eye.gy = y; say.glance();
+}
+function moveEye(dt) {
+  const calmly = calm.matches, eye = tattoo, stir = eye.stir;
+  // it leans after the pointer, and drifts by itself when there is none
+  gaze.idle += dt;
+  if (gaze.idle > 3 && !calmly) { gaze.tx = 0.60 * Math.sin(time * 0.55); gaze.ty = 0.45 * Math.sin(time * 0.38 + 1); }
+  gaze.x += (gaze.tx - gaze.x) * (1 - Math.exp(-dt * 4)); gaze.y += (gaze.ty - gaze.y) * (1 - Math.exp(-dt * 4));
+  if (gaze.idle > 3) { gaze.next -= dt; if (gaze.next < 0) { gaze.next = between(5, 10); gaze.still = 1; } } else gaze.still = gaze.idle > 0.25 ? 1 : 0;
+  if (gaze.still && showing() && eye.on && !stir.on && !calmly && drag.id === null) glance(eye);
+  gaze.still = 0;
+  const busy = showing() && stir.on && stir.r > 1 ? Math.sin(Math.PI * clamp(stir.t / stir.len, 0, 1)) : 0;
+  flush += (busy * 0.45 - flush) * (1 - Math.exp(-dt * 2));             // the skin reddens while it happens
+}
+
+// ---------------------------------------------------------------- the sheet
+const WAVE = 1.7, WAVE_W = 0.12;
+let lungs = 0;
+function step(dt) {
+  time += dt; lungs += dt * 1.1;
+  movePebble(dt); moveFingers(dt);
+  for (const r of rings) r.t += dt;
+  rings = rings.filter(r => r.t < 2.2);
+  const swell = calm.matches ? 0 : 1.6, T = 1.1 / (CELL * CELL), K = 230, c = 1 / (1 + 9 * dt);
+  for (let j = 1; j < GH - 1; j++) for (let i = 1; i < GW - 1; i++) {
+    const k = i + j * GW, x = i * CELL - gx, y = j * CELL - gy;
+    let fx = 0, fy = 0, fz = swell * Math.sin(lungs - x * 0.9 + y * 0.6);
+    for (const r of rings) {
+      const dx = x - r.x, dy = y - r.y, d = Math.sqrt(dx * dx + dy * dy) + 1e-3, z = (d - r.t * WAVE) / WAVE_W;
+      if (z > 2.5 || z < -2.5) continue;
+      const f = r.power * Math.exp(-z * z - d * 1.2);
+      fz += f * 20; fx += dx / d * f * 14; fy += dy / d * f * 14;
+    }
+    vx[k] = (vx[k] + (fx + T * 0.6 * (ux[k - 1] + ux[k + 1] + ux[k - GW] + ux[k + GW] - 4 * ux[k]) - K * ux[k]) * dt) * c;
+    vy[k] = (vy[k] + (fy + T * 0.6 * (uy[k - 1] + uy[k + 1] + uy[k - GW] + uy[k + GW] - 4 * uy[k]) - K * uy[k]) * dt) * c;
+    vz[k] = (vz[k] + (fz + T * (uz[k - 1] + uz[k + 1] + uz[k - GW] + uz[k + GW] - 4 * uz[k]) - K * uz[k]) * dt) * c;
+  }
+  for (let k = 0; k < GW * GH; k++) {
+    ux[k] = clamp(ux[k] + vx[k] * dt, -0.12, 0.12); uy[k] = clamp(uy[k] + vy[k] * dt, -0.12, 0.12); uz[k] = clamp(uz[k] + vz[k] * dt, -0.13, 0.10);
+  }
+  moveEye(dt); moveOrb(dt);
+}
+
+// ---------------------------------------------------------------- drawing
+let prog, lashProg, lashes, lashCount, inkProg, brownProg, brownTex, flat, sheetTex, peltTex, diceTex, lastInk = 0, quality = 1;
+function texture(params) {
+  const t = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D, t);
+  for (const [k, v] of Object.entries({ MIN_FILTER: 'LINEAR', MAG_FILTER: 'LINEAR', WRAP_S: 'CLAMP_TO_EDGE', WRAP_T: 'CLAMP_TO_EDGE', ...params }))
+    gl.texParameteri(gl.TEXTURE_2D, gl['TEXTURE_' + k], gl[v]);
+  return t;
+}
+// the fine criss-cross of real skin: a tiling net of cells, stored as slope and height
+function growPelt() {
+  const N = 1024, C = 30, px = new Float32Array(C * C), py = new Float32Array(C * C), h = new Float32Array(N * N);
+  const seed = px.map(() => Math.random()), sac = new Float32Array(N * N);
+  for (let i = 0; i < C * C; i++) { px[i] = Math.random(); py[i] = Math.random(); }
+  for (let y = 0; y < N; y++) for (let x = 0; x < N; x++) {
+    const u = x / N * C, v = y / N * C, a = Math.floor(u), b = Math.floor(v);
+    let d1 = 9, d2 = 9, s = 1;
+    for (let j = -1; j <= 1; j++) for (let i = -1; i <= 1; i++) {
+      const k = (a + i + C) % C + (b + j + C) % C * C, d = Math.hypot(a + i + px[k] - u, b + j + py[k] - v);
+      if (d < d1) { d2 = d1; d1 = d; } else if (d < d2) d2 = d;
+      const big = seed[k] ** 2;
+      if (big > 0.12) s = Math.min(s, d / big);
+    }
+    sac[x + y * N] = s;
+    h[x + y * N] = smooth(-0.05, 0.38, d2 - d1);
+  }
+  const out = new Uint8Array(N * N * 4), at = (x, y) => h[(x + N) % N + (y + N) % N * N];
+  for (let y = 0; y < N; y++) for (let x = 0; x < N; x++) {
+    const k = (x + y * N) * 4;
+    out[k] = 128 + clamp((at(x + 1, y) - at(x - 1, y)) * 500, -127, 127);
+    out[k + 1] = 128 + clamp((at(x, y + 1) - at(x, y - 1)) * 500, -127, 127);
+    out[k + 2] = at(x, y) * 255; out[k + 3] = sac[x + y * N] * 255;
+  }
+  const t = texture({ MIN_FILTER: 'LINEAR_MIPMAP_LINEAR', WRAP_S: 'REPEAT', WRAP_T: 'REPEAT' });
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, N, N, 0, gl.RGBA, gl.UNSIGNED_BYTE, out);
+  gl.generateMipmap(gl.TEXTURE_2D);
+  return t;
+}
+
+function throwDice() {                    // the same throw every time, so the skin is always the same skin
+  const N = 256, h = new Uint8Array(N * N), out = new Uint8Array(N * N * 4);
+  let s = 11;
+  for (let i = 0; i < h.length; i++) { s = s + 0x6D2B79F5 | 0; let t = Math.imul(s ^ s >>> 15, 1 | s); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; h[i] = (t ^ t >>> 14) >>> 24; }
+  for (let y = 0; y < N; y++) for (let x = 0; x < N; x++) {
+    const k = (x + y * N) * 4, x1 = (x + 1) % N, y1 = (y + 1) % N * N;
+    out[k] = h[x + y * N]; out[k + 1] = h[x1 + y * N]; out[k + 2] = h[x + y1]; out[k + 3] = h[x1 + y1];
+  }
+  const t = texture({ MIN_FILTER: 'NEAREST', MAG_FILTER: 'NEAREST' });
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, N, N, 0, gl.RGBA, gl.UNSIGNED_BYTE, out);
+  return t;
+}
+
+function initGL() {
+  gl.getExtension('EXT_color_buffer_half_float');
+  const fine = gl.getExtension('EXT_color_buffer_float');
+  prog = program(FLAT_VS, SKIN_FS); inkProg = program(FLAT_VS, INK_FS); brownProg = program(FLAT_VS, BROWN_FS); brownTex = texture({});
+  lashProg = program(LASH_VS, LASH_FS); growLashes();
+  flat = gl.createVertexArray(); gl.bindVertexArray(flat);
+  gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer()); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
+  gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+  gl.activeTexture(gl.TEXTURE0);
+  sheetTex = texture({}); diceTex = throwDice(); peltTex = growPelt();
+  const tanks = () => [0, 1].map(() => {
+    const t = texture({ MIN_FILTER: 'LINEAR_MIPMAP_LINEAR' }), f = gl.createFramebuffer();
+    gl.texStorage2D(gl.TEXTURE_2D, Math.log2(INK) + 1, fine ? gl.RGBA16F : gl.RGBA8, INK, INK);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, f); gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, t, 0);
+    gl.clearColor(0, 0, 0, 1); gl.clear(gl.COLOR_BUFFER_BIT); gl.generateMipmap(gl.TEXTURE_2D);
+    return { t, f };
+  });
+  tattoo.want = texture({ MIN_FILTER: 'LINEAR_MIPMAP_LINEAR' }); tattoo.tanks = tanks(); tattoo.stir.redraw = tattoo.stir.snap = true;
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  paintBrown();
+}
+function growLashes() {
+  let s = 7; const dice = () => { s = (s * 16807) % 2147483647; return s / 2147483647; }, v = [], M = 12;
+  const hair = (x, top, len) => {
+    const w = dice(), at = (i, e) => v.push(x, top, len * LASH, w, i / M, e);
+    for (let i = 0; i < M; i++) { at(i, -1); at(i, 1); at(i + 1, -1); at(i + 1, -1); at(i, 1); at(i + 1, 1); }
+  };
+  for (let i = 0; i < 38; i++) if (dice() > 0.22) hair(-0.34 + 0.77 * (i + 0.9 * dice()) / 38, 1, 0.070 + 0.110 * dice() + 0.045 * i / 38);
+  for (let i = 0; i < 22; i++) if (dice() > 0.28) hair(-0.24 + 0.63 * (i + 0.9 * dice()) / 22, 0, 0.035 + 0.055 * dice());
+  lashCount = v.length / 6; lashes = gl.createVertexArray(); gl.bindVertexArray(lashes);
+  gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer()); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(v), gl.STATIC_DRAW);
+  gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 4, gl.FLOAT, false, 24, 0);
+  gl.enableVertexAttribArray(2); gl.vertexAttribPointer(2, 2, gl.FLOAT, false, 24, 16);
+}
+function paintBrown() {
+  const W = 4096, H = 2048, f = gl.createFramebuffer(), { p, u } = brownProg;
+  gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, brownTex);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, W, H, 0, gl.RED, gl.UNSIGNED_BYTE, null);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, f); gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, brownTex, 0);
+  gl.bindTexture(gl.TEXTURE_2D, diceTex);
+  gl.useProgram(p); gl.viewport(0, 0, W, H); gl.uniform1i(u.uDice, 0);
+  gl.bindVertexArray(flat); gl.drawArrays(gl.TRIANGLES, 0, 3);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null); gl.deleteFramebuffer(f);
+}
+// carry the pigment along, but only while it is loose or still leaving a stain
+function moveInk(eye, dt) {
+  const { stir, tanks } = eye;
+  gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, eye.want);
+  if (stir.redraw) {
+    stir.redraw = false; drawArt(eye);
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true); gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, pen.canvas); gl.generateMipmap(gl.TEXTURE_2D);
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false); gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+  }
+  if (stir.on) { stir.t += dt; eye.stained = 14; if (stir.t >= stir.len) stir.on = false; }
+  else if (eye.stained > 0) eye.stained -= dt; else if (!stir.snap) return;
+  const { p, u } = inkProg, was = tanks[eye.tank], now = tanks[eye.tank ^= 1];
+  gl.useProgram(p); gl.bindFramebuffer(gl.FRAMEBUFFER, now.f); gl.viewport(0, 0, INK, INK);
+  gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, was.t);
+  gl.uniform1i(u.uWas, 0); gl.uniform1i(u.uDice, 3); gl.activeTexture(gl.TEXTURE3); gl.bindTexture(gl.TEXTURE_2D, diceTex); gl.activeTexture(gl.TEXTURE0); gl.uniform1i(u.uWant, 1);
+  gl.uniform4f(u.uStir, stir.x, stir.y, stir.r, stir.on && !stir.snap ? stir.t / stir.len : 1);
+  gl.uniform1f(u.uDt, dt); gl.uniform1f(u.uTime, time % 1000); gl.uniform1f(u.uDrift, calm.matches ? 0 : DRIFT);
+  gl.bindVertexArray(flat); gl.drawArrays(gl.TRIANGLES, 0, 3);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  gl.bindTexture(gl.TEXTURE_2D, now.t); gl.generateMipmap(gl.TEXTURE_2D);
+  stir.snap = false;
+}
+
+function sizeCanvas() {
+  const dpr = Math.min(devicePixelRatio || 1, 2) * quality;
+  canvas.width = Math.max(1, Math.round(innerWidth * dpr)); canvas.height = Math.max(1, Math.round(innerHeight * dpr));
+}
+function layout() {
+  const asp = innerWidth / innerHeight;
+  hy = Math.max(1.20, 1.27 / asp); hx = hy * asp;
+  GW = GH = Math.ceil(REACH * 2 / CELL) + 1;
+  gx = (GW - 1) * CELL / 2; gy = (GH - 1) * CELL / 2;
+  [ux, uy, uz, vx, vy, vz] = Array.from({ length: 6 }, () => new Float32Array(GW * GH));
+  sheetData = new Float32Array(GW * GH * 4);
+  fingers.clear(); rings = []; drag.id = null; pose();
+  sizeCanvas();
+  // put the keyboard control where the inked one is
+  const px = innerHeight / 2 / hy, w = EYE * 1.25;
+  Object.assign($('kEye').style, { left: (hx - w) * px + 'px', top: (hy - peb.y - w) * px + 'px', width: 2 * w * px + 'px', height: 2 * w * px + 'px' });
+}
+function draw() {
+  for (let k = 0; k < GW * GH; k++) { sheetData[k * 4] = ux[k]; sheetData[k * 4 + 1] = uy[k]; sheetData[k * 4 + 2] = uz[k]; }
+  const dt = clamp(time - lastInk, 0, 1 / 30); lastInk = time;
+  moveInk(tattoo, dt);
+  [sheetTex, peltTex, tattoo.tanks[tattoo.tank].t, diceTex, brownTex].forEach((t, i) => { gl.activeTexture(gl.TEXTURE0 + i); gl.bindTexture(gl.TEXTURE_2D, t); });
+  gl.activeTexture(gl.TEXTURE0);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA16F, GW, GH, 0, gl.RGBA, gl.FLOAT, sheetData);
+  const { p, u } = prog;
+  gl.viewport(0, 0, canvas.width, canvas.height);
+  gl.useProgram(p);
+  gl.uniform2f(u.uHalf, hx, hy); gl.uniform1i(u.uSheet, 0); gl.uniform1i(u.uPelt, 1); gl.uniform1i(u.uInkBack, 2); gl.uniform1i(u.uBrown, 4); gl.uniform1i(u.uDice, 3); gl.uniform3f(u.uGrid, gx, gy, CELL);
+  gl.uniform3f(u.uEye, 0, -EYE_Y, EYE); gl.uniform1f(u.uInkPx, INK / (2 * SPAN * EYE));
+  gl.uniformMatrix3fv(u.uTurn, false, peb.m); gl.uniform3f(u.uBody, ...peb.size); gl.uniform3f(u.uSeat, 0, peb.y, 0); gl.uniform1f(u.uSide, peb.sheet); gl.uniform1f(u.uPx, 2 * hy / canvas.height); gl.uniform1f(u.uFlush, flush); gl.uniform1f(u.uPupil, orb.pupil);
+  const lids = u => { gl.uniform3f(u.uBall, ...ball()); gl.uniform3f(u.uLid, orb.up, orb.low, orb.tight); gl.uniformMatrix3fv(u.uLook, false, orb.look); };
+  lids(u); gl.enable(gl.DEPTH_TEST); gl.depthFunc(gl.ALWAYS); gl.depthMask(true);
+  gl.bindVertexArray(flat); gl.drawArrays(gl.TRIANGLES, 0, 3);
+  if (LASH > 0) {                         // lashes, wherever the skin does not hide them
+  const l = lashProg.u; gl.useProgram(lashProg.p); lids(l);
+  gl.uniformMatrix3fv(l.uTurn, false, peb.m); gl.uniform3f(l.uSeat, 0, peb.y, 0); gl.uniform2f(l.uHalf, hx, hy); gl.uniform1f(l.uPx, 2 * hy / canvas.height);
+  gl.depthFunc(gl.LESS); gl.depthMask(false); gl.enable(gl.BLEND); gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+  gl.bindVertexArray(lashes); gl.drawArrays(gl.TRIANGLES, 0, lashCount);
+  }
+  gl.disable(gl.BLEND); gl.disable(gl.DEPTH_TEST);
+}
+
+// ---------------------------------------------------------------- keyboard and buttons
+$('kEye').onclick = () => { wakeAudio(); toggle(); };
+$('flip').onclick = () => { wakeAudio(); turnOver(); };
+$('kEye').onkeydown = e => { const way = { ArrowLeft: -1, ArrowRight: 1 }[e.key]; if (way) { e.preventDefault(); wakeAudio(); turnOver(way); } };
+$('mute').onclick = () => {
+  wakeAudio();
+  muted = !muted;
+  if (ac) bus.gain.setTargetAtTime(muted ? 0 : 0.55, ac.currentTime, 0.02);
+  $('mute').textContent = muted ? 'Unmute' : 'Mute';
+};
+
+// ---------------------------------------------------------------- main loop
+const STEP = 1 / 180;
+let last = 0, owed = 0, slow = 0, frames = 0, before = 0, settled = false;
+function frame(now) {
+  requestAnimationFrame(frame);
+  if (gl.isContextLost()) return;
+  const gap = (now - last) / 1000; last = now;
+  if (gap <= 0) return;
+  owed = Math.min(owed + gap, 0.06);
+  while (owed >= STEP) { step(STEP); owed -= STEP; }
+  draw();
+  // if the machine can't keep up, trade sharpness for smoothness. The first moments are always slow, so they don't count
+  if (time > 2.5 && gap < 0.25) { slow += gap; frames++; }
+  if (frames >= 90) {
+    const pace = slow / frames;
+    if (before && pace > before * 0.93) {       // that didn't help, so the screen itself is slow: put it back
+      quality /= 0.8; sizeCanvas(); before = 0; settled = true;
+    } else if (pace > 1 / 45 && quality > 0.85 && !settled) { before = pace; quality *= 0.8; sizeCanvas(); }
+    else before = 0;
+    slow = frames = 0;
+  }
+}
+
+if (!gl) {
+  hint.textContent = 'This page needs WebGL 2, which this browser does not have switched on.';
+} else {
+  initGL();
+  layout();
+  let timer;
+  addEventListener('resize', () => { clearTimeout(timer); timer = setTimeout(layout, 150); });
+  canvas.addEventListener('webglcontextlost', e => e.preventDefault());
+  canvas.addEventListener('webglcontextrestored', () => { initGL(); layout(); });
+  requestAnimationFrame(t => { last = t; requestAnimationFrame(frame); });
+}
+</script>
+</body>
+</html>

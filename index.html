@@ -1,0 +1,47 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>items</title>
+<meta name="description" content="Toys and demos to poke at in the browser.">
+<style>
+  :root { color-scheme: dark; }
+  body {
+    margin: 0; min-height: 100vh; box-sizing: border-box; padding: clamp(28px, 7vw, 88px) clamp(20px, 6vw, 80px);
+    background: #1f171b; color: #fff1e4; font: 17px/1.5 ui-rounded, "Avenir Next", system-ui, sans-serif;
+  }
+  h1 { margin: 0; font-size: clamp(40px, 7vw, 68px); line-height: 1; font-weight: 600; letter-spacing: -0.03em; }
+  header p { margin: 12px 0 clamp(28px, 5vw, 52px); color: #c9b3aa; }
+  ul { list-style: none; margin: 0; padding: 0; display: grid; gap: 36px 28px; grid-template-columns: repeat(auto-fill, minmax(min(100%, 320px), 1fr)); }
+  li { max-width: 520px; }
+  a { display: block; color: inherit; text-decoration: none; border-radius: 18px; }
+  a:focus-visible { outline: 3px solid #fff1e4; outline-offset: 6px; }
+  .pic { display: block; overflow: hidden; border-radius: 18px; aspect-ratio: 4 / 3; background: #33262a; }
+  img { display: block; width: 100%; height: 100%; object-fit: cover; transition: transform 0.5s ease-out; }
+  a:hover img { transform: scale(1.05); }
+  h2 { margin: 14px 0 0; font-size: 22px; line-height: 1.3; font-weight: 600; }
+  a:hover h2 { text-decoration: underline; text-underline-offset: 4px; }
+  li p { margin: 2px 0 0; color: #c9b3aa; }
+  @media (prefers-reduced-motion: reduce) { img { transition: none; } a:hover img { transform: none; } }
+</style>
+</head>
+<body>
+<header>
+  <h1>items</h1>
+  <p>Toys and demos to poke at.</p>
+</header>
+<main>
+  <ul>
+    <!-- To add an item: make a folder with index.html and a 4:3 thumb.jpg, then copy this block. -->
+    <li>
+      <a href="skin-eye/">
+        <span class="pic"><img src="skin-eye/thumb.jpg" width="960" height="720" alt=""></span>
+        <h2>skin-eye</h2>
+        <p>Move, and it watches. Drag to turn it over.</p>
+      </a>
+    </li>
+  </ul>
+</main>
+</body>
+</html>
