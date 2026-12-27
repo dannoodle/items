@@ -10,7 +10,7 @@
     position: fixed; inset: 0; width: 100%; height: 100%; display: block;
     touch-action: none; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none;
   }
-  #hint, #flip {
+  #hint, #flip, #zoom button {
     font: 15px/1.5 ui-rounded, "Avenir Next", system-ui, sans-serif; color: #fff1e4; background: #1d1626;
   }
   #hint {
@@ -19,6 +19,10 @@
     margin: 0; padding: 8px 18px; border-radius: 22px; text-align: center; pointer-events: none; transition: opacity 1.2s;
   }
   #hint.gone { opacity: 0; }
+  #zoom { position: fixed; top: max(16px, env(safe-area-inset-top)); right: 16px; display: flex; gap: 8px; }
+  #zoom button { width: 44px; height: 44px; padding: 0; border: 0; border-radius: 22px; font-size: 24px; line-height: 1; cursor: pointer; opacity: 0.75; touch-action: manipulation; }
+  #zoom button:hover, #zoom button:focus-visible { opacity: 1; }
+  #zoom button[aria-disabled=true] { opacity: 0.3; cursor: default; }
   #flip {
     position: fixed; left: 16px; top: max(16px, env(safe-area-inset-top)); min-height: 44px;
     border: 0; border-radius: 22px; padding: 0 16px; cursor: pointer; opacity: 0.75;
@@ -28,14 +32,15 @@
   .key { position: fixed; margin: 0; padding: 0; border: 0; background: none; appearance: none; -webkit-appearance: none;
          pointer-events: none; color: transparent; border-radius: 40px; }
   .key:focus { outline: none; }
-  .key:focus-visible, #flip:focus-visible { outline: 3px solid #fff1e4; outline-offset: 2px; box-shadow: 0 0 0 9px #1d1626; }
+  .key:focus-visible, #zoom button:focus-visible, #flip:focus-visible { outline: 3px solid #fff1e4; outline-offset: 2px; box-shadow: 0 0 0 9px #1d1626; }
 </style>
 </head>
 <body>
 <canvas id="c" aria-hidden="true"></canvas>
 <button class="key" id="kEye" role="switch" aria-label="Eye: open" aria-checked="true"></button>
 <button id="flip">Turn over</button>
-<p id="hint">Move, and it watches. Press the eye to shut it. Drag to turn it over.</p>
+<div id="zoom" role="group" aria-label="Zoom"><button id="out" aria-label="Zoom out" aria-disabled="true">−</button><button id="in" aria-label="Zoom in">+</button></div>
+<p id="hint">Move, and it watches. Press the eye to shut it. Drag to turn it over, pinch to zoom.</p>
 
 <script>
 'use strict';
@@ -45,6 +50,7 @@
 // ---------------------------------------------------------------- tunables
 const START   = 0.60;     // sharpness to begin with: 1 is full
 const LEAST   = 0.35;     // it never gets blurrier than this
+const CLOSEST = 5;        // how far in it zooms
 const WANTED  = 1 / 40;   // seconds a frame may take before sharpness is given up
 const DEPTH   = 0.012;    // how far under the surface the ink begins
 const THICK   = 0.10;    // how far down it has sunk over the years
@@ -243,7 +249,7 @@ const SKIN_FS = `#version 300 es
 precision highp float;
 precision highp int;
 in vec2 vUv;
-uniform vec2 uHalf;                       // half the view, in skin units
+uniform vec2 uHalf, uMid;                 // half the view, and its middle, in skin units
 uniform sampler2D uFelt, uFeltSlope, uPelt, uInkBack, uBrown, uBlood;
 uniform float uPupil;
 uniform mat3 uTurn;                       // from the pebble to the room
@@ -508,7 +514,7 @@ vec3 room(vec2 P, float far) {
 }
 void main() {
   const float AWAY = 5.0;
-  vec2 P = (vUv * 2.0 - 1.0) * uHalf;
+  vec2 P = (vUv * 2.0 - 1.0) * uHalf + uMid;
   vec3 O = (vec3(0, 0, AWAY) - uSeat) * uTurn, d = normalize(vec3(P, -AWAY)) * uTurn, up;
   // the ray's nearest approach to the middle of the pebble, then the skin on this side of it
   // only close to the outline does it take a search: elsewhere the nearest approach to a plain ball will do
@@ -609,7 +615,7 @@ const LASH_VS = `#version 300 es
 precision highp float;
 layout(location=1) in vec4 aLash;
 layout(location=2) in vec2 aOn;           // how far along the hair, which edge
-uniform mat3 uTurn; uniform vec3 uSeat; uniform vec2 uHalf; uniform float uPx;
+uniform mat3 uTurn; uniform vec3 uSeat; uniform vec2 uHalf, uMid; uniform float uPx;
 out vec3 vHair;
 ${LIDS}
 vec3 at(float s) {
@@ -625,7 +631,7 @@ void main() {
   float w = 0.0036 * (0.75 + 0.5 * aLash.w) * (1.0 - 0.93 * aOn.x * aOn.x), wide = max(w, uPx * 0.6) + uPx;
   a.xy += vec2(-t.y, t.x) * aOn.y * wide;
   vHair = vec3(aOn.y * wide / uPx, w / uPx, aOn.x);
-  gl_Position = vec4(a.xy / uHalf, ((a.z - 0.030 - 3.0) / 4.0) * 2.0 - 1.0, 1);
+  gl_Position = vec4((a.xy - uMid) / uHalf, ((a.z - 0.030 - 3.0) / 4.0) * 2.0 - 1.0, 1);
 }`;
 const LASH_FS = `#version 300 es
 precision highp float;
@@ -716,7 +722,37 @@ function drawArt(eye) {
 }
 
 // ---------------------------------------------------------------- the skin
-let hx = 1.6, hy = 1, time = 0;
+let hx = 1.6, hy = 1, time = 0;           // half the view, in skin units
+// ---- looking closer. x, y: what is in the middle of the view. wx, wy: half the view when not zoomed at all
+const view = { z: 1, to: 1, ax: 0, ay: 0, x: 0, y: 0, wx: 1.6, wy: 1, sharp: 0 };
+const across = e => e.clientX / innerWidth * 2 - 1, upward = e => 1 - e.clientY / innerHeight * 2;
+function zoomTo(z, ax, ay) {              // whatever is at ax, ay on the screen (-1 to 1) stays there
+  const V = view, x = V.x + ax * hx, y = V.y + ay * hy, was = V.z;
+  V.z = clamp(z, 1, CLOSEST); hx = V.wx / V.z; hy = V.wy / V.z;
+  const mx = Math.min(V.wx - hx, SHAPE[0]), my = Math.min(V.wy - hy, SHAPE[1]);       // it cannot be lost off the side
+  V.x = clamp(x - ax * hx, -mx, mx); V.y = clamp(y - ay * hy, -my, my);
+  // close to, skin fills the screen and is slower to draw. Going back out, it gets its sharpness back
+  if (was !== V.z) {
+    pacer.before = 0; pacer.top = 1;
+    if (was === 1) view.sharp = quality; else if (V.z === 1 && view.sharp > quality) sharpen(view.sharp);
+  }
+  placeKey();
+  $('in').setAttribute('aria-disabled', V.to >= CLOSEST); $('out').setAttribute('aria-disabled', V.to <= 1);
+}
+function zoomBy(k, ax = 0, ay = 0) {
+  Object.assign(view, { to: clamp(view.to * k, 1, CLOSEST), ax, ay });
+  if (view.to < 1.02) view.to = 1;
+  if (calm.matches) zoomTo(view.to, ax, ay);
+}
+function moveView(dt) {
+  const V = view; if (V.z === V.to) return;
+  const z = V.z * (V.to / V.z) ** (1 - Math.exp(-dt * 12));
+  zoomTo(Math.abs(z / V.to - 1) < 0.002 ? V.to : z, V.ax, V.ay);
+}
+function placeKey() {                     // put the keyboard control where the eye is
+  const px = innerHeight / 2 / hy, w = EYE * 1.25;
+  Object.assign($('kEye').style, { left: (hx - view.x - w) * px + 'px', top: (hy + view.y - peb.y - w) * px + 'px', width: 2 * w * px + 'px', height: 2 * w * px + 'px' });
+}
 const CELL = 0.06;
 let GW = 0, GH = 0, gx = 0, gy = 0, ux, uy, uz, vx, vy, vz, sheetData, rings = [];
 function near(x, y, size, fn) {
@@ -747,7 +783,7 @@ function bodyAt(x, y, z) {                // as in the shader: 1 on the skin, an
   return [m ** (1 / BOX), r ** (BOX - 2) * ex / a * k, r ** (BOX - 2) * ey / b * k, w ** (BOX - 1) * Math.sign(z) / c * k];
 }
 function cast(clientX, clientY) {         // what is under the pointer: which face, and where on its map
-  const px = (clientX / innerWidth * 2 - 1) * hx, py = (1 - clientY / innerHeight * 2) * hy, l = Math.hypot(px, py, AWAY);
+  const px = (clientX / innerWidth * 2 - 1) * hx + view.x, py = (1 - clientY / innerHeight * 2) * hy + view.y, l = Math.hypot(px, py, AWAY);
   const o = toBody([0, -peb.y, AWAY]), d = toBody([px / l, py / l, -AWAY / l]), at = t => bodyAt(o[0] + d[0] * t, o[1] + d[1] * t, o[2] + d[2] * t);
   const map = (x, y, z) => {
     const side = z < 0 ? 1 : 0, r = Math.hypot(x, y) + 1e-6, b = Math.min(r / EYE_SCALE, 0.5), k = 1 + 0.80 * (Math.max(peb.size[2] - Math.abs(z), 0) + (side ? 0 : (0.6 * Math.asin(b / 0.6) - b) * 1.25 * EYE_SCALE)) / r;
@@ -782,7 +818,7 @@ function moveOrb(dt) {
   const still = calm.matches, on = faces[0].on, watching = gaze.idle < 4;
   orb.wait -= dt; orb.next -= dt; orb.blink -= dt; orb.shutFor -= dt;
   orb.wary *= Math.exp(-dt * 0.9); orb.cosy *= Math.exp(-dt * 0.35);
-  const aim = watching ? [gaze.tx * hx, gaze.ty * hy, 3.0] : null;
+  const aim = watching ? [gaze.tx * hx + view.x, gaze.ty * hy + view.y, 3.0] : null;
   if (aim && orb.wait < 0) {
     const [a, e] = angles(aim), [a0, e0] = angles(orb.spot), off = Math.hypot(a - a0, e - e0);
     if (off > 0.035) {                    // a jump, landing a touch short when it is a long one
@@ -804,7 +840,7 @@ function moveOrb(dt) {
   orb.look = [ca, 0, -sa, -sa * se, ce, -ca * se, ...f];
   // the pupil: tight towards the lamp, wide for something close
   const m = peb.m, dot = -0.560 * (m[0] * f[0] + m[3] * f[1] + m[6] * f[2]) + 0.600 * (m[1] * f[0] + m[4] * f[1] + m[7] * f[2]) + 0.571 * (m[2] * f[0] + m[5] * f[1] + m[8] * f[2]);
-  const close = watching ? smooth(1.0, 0.15, Math.hypot(gaze.tx * hx, gaze.ty * hy - peb.y)) : 0;
+  const close = watching ? smooth(1.0, 0.15, Math.hypot(gaze.tx * hx + view.x, gaze.ty * hy + view.y - peb.y)) : 0;
   const wide = clamp((0.215 - 0.15 * smooth(0.30, 0.95, dot) + 0.10 * close + 0.10 * orb.wary + (still ? 0 : 0.012 * Math.sin(time * 1.9) * Math.sin(time * 0.7))) * PUPIL, 0.05, 0.44);
   orb.pupil += (wide - orb.pupil) * (1 - Math.exp(-dt * (wide < orb.pupil ? 5 : 2.2)));
   // blinks, unevenly, and sometimes two
@@ -839,7 +875,7 @@ function tellFace() { const n = showing(); $('kEye').setAttribute('aria-checked'
 function useSheet(side) { if (side === peb.sheet) return; peb.sheet = side; for (const a of [ux, uy, uz, vx, vy, vz]) a.fill(0); rings = []; }
 function movePebble(dt) {
   const still = calm.matches, held = drag.id !== null;
-  let yaw = peb.turns * Math.PI + gaze.x * LEAN, pitch = -gaze.y * LEAN * 0.75, push = 0;
+  let yaw = peb.turns * Math.PI + gaze.x * LEAN / view.z, pitch = -gaze.y * LEAN * 0.75 / view.z, push = 0;
   if (held) { yaw = drag.yaw; pitch = drag.pitch; }
   for (const f of fingers.values()) if (f.on) { push += f.press; if (!held || f.far < 12) { yaw += f.x * 0.13 * f.press; pitch -= f.y * 0.13 * f.press; } }
   const K = held ? 150 : still ? 60 : 26, C = held ? 19 : still ? 16 : 5.0;
@@ -862,8 +898,25 @@ function place(e) {
   if (f.down) f.far = Math.max(f.far, Math.hypot(e.clientX - f.cx, e.clientY - f.cy));
   return f;
 }
-let used = false;
+let used = false, pinch = null;
+// two fingers: closer, further, and along
+function startPinch() {
+  const two = [...fingers].filter(([, f]) => f.down).slice(0, 2); if (two.length < 2) return;
+  for (const [, f] of two) { f.on = false; f.far = 99; }                         // neither is a press any more
+  drag.id = null; pinch = { ids: two.map(([id]) => id), ...span(two.map(([, f]) => f)) }; view.to = view.z;
+}
+function span([a, b]) { return { x: (a.nx + b.nx) / innerWidth - 1, y: 1 - (a.ny + b.ny) / innerHeight, wide: Math.max(Math.hypot(a.nx - b.nx, a.ny - b.ny), 20) }; }
+function movePinch() {
+  const now = span(pinch.ids.map(id => fingers.get(id)));
+  view.x -= (now.x - pinch.x) * hx; view.y -= (now.y - pinch.y) * hy;
+  view.to = clamp(view.z * now.wide / pinch.wide, 1, CLOSEST); if (view.to < 1.02 && now.wide < pinch.wide) view.to = 1;
+  zoomTo(view.to, now.x, now.y); Object.assign(pinch, now);
+}
 canvas.addEventListener('pointermove', e => {
+  if (pinch) {
+    const f = fingers.get(e.pointerId); if (f && pinch.ids.includes(e.pointerId)) { f.nx = e.clientX; f.ny = e.clientY; movePinch(); }
+    return;
+  }
   const f = place(e);
   if (drag.id === e.pointerId) {
     const unit = 2 * hy / innerHeight * 1.15;
@@ -874,14 +927,17 @@ canvas.addEventListener('pointermove', e => {
   canvas.style.cursor = f.down && f.far > 6 ? 'grabbing' : onEye(hit) ? 'pointer' : 'grab';
 });
 canvas.addEventListener('pointerdown', e => {
+  if (pinch) return;
   const f = place(e), hit = cast(e.clientX, e.clientY);
   Object.assign(f, { down: true, far: 0, cx: e.clientX, cy: e.clientY, on: !!hit, eye: onEye(hit), press: 0 });
   if (hit) { useSheet(hit.side); f.x = f.tx = hit.x; f.y = f.ty = hit.y; }
   if (drag.id === null) Object.assign(drag, { id: e.pointerId, cx: e.clientX, cy: e.clientY, yaw: peb.yaw, pitch: peb.pitch });
   try { canvas.setPointerCapture(e.pointerId); } catch {}
+  if (e.pointerType === 'touch') startPinch();
   if (!used) { used = true; setTimeout(() => hint.classList.add('gone'), 5000); }
 });
 function release(e, cancelled) {
+  if (pinch && pinch.ids.includes(e.pointerId)) pinch = null;
   const f = fingers.get(e.pointerId);
   if (!f) return;
   if (drag.id === e.pointerId) {
@@ -900,6 +956,16 @@ function release(e, cancelled) {
 canvas.addEventListener('pointerup', e => release(e, false));
 canvas.addEventListener('pointercancel', e => release(e, true));
 canvas.addEventListener('pointerleave', e => { const f = fingers.get(e.pointerId); if (f && !f.down) f.gone = true; });
+canvas.addEventListener('wheel', e => {   // a trackpad pinch arrives as a wheel with ctrl held
+  e.preventDefault();
+  const far = e.deltaY * (e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? innerHeight : 1);
+  zoomBy(Math.exp(-clamp(far, -120, 120) * (e.ctrlKey ? 0.010 : 0.002)), across(e), upward(e));
+}, { passive: false });
+if (!('ontouchend' in window)) {          // Safari on a Mac has its own events for that
+  let was = 1;
+  canvas.addEventListener('gesturestart', e => { e.preventDefault(); was = 1; });
+  canvas.addEventListener('gesturechange', e => { e.preventDefault(); zoomBy(e.scale / was, across(e), upward(e)); was = e.scale; });
+}
 canvas.addEventListener('contextmenu', e => e.preventDefault());
 
 function moveFingers(dt) {
@@ -928,7 +994,7 @@ function toggle(x = 0, y = -EYE_Y) {       // as one closes, the other opens
   ring(x, y, 0.5); thump(x, y, 0.2, 0.4); peb.vs += 0.5;
 }
 function glance(eye) {                    // look towards the pointer, once it has stopped somewhere new
-  const x = clamp(gaze.tx * hx / 0.9, -1, 1), y = clamp(-gaze.ty * hy / 0.7, -1, 1);
+  const x = clamp((gaze.tx * hx + view.x) / 0.9, -1, 1), y = clamp(-(gaze.ty * hy + view.y) / 0.7, -1, 1);
   if (Math.hypot(x - eye.gx, y - eye.gy) < 0.45) return;
   loosen(eye, (eye.gx + x) * 0.10, -(eye.gy + y) * 0.035, 0.74, GLANCE);
   eye.gx = x; eye.gy = y;
@@ -1135,16 +1201,14 @@ function sizeCanvas() {
 }
 function layout() {
   const asp = innerWidth / innerHeight;
-  hy = Math.max(1.20, 1.27 / asp); hx = hy * asp;
+  view.wy = Math.max(1.20, 1.27 / asp); view.wx = view.wy * asp;
   GW = GH = Math.ceil(REACH * 2 / CELL) + 1;
   gx = (GW - 1) * CELL / 2; gy = (GH - 1) * CELL / 2;
   [ux, uy, uz, vx, vy, vz] = Array.from({ length: 6 }, () => new Float32Array(GW * GH));
   sheetData = new Float32Array(GW * GH * 4);
   fingers.clear(); rings = []; drag.id = null; pose();
   sizeCanvas();
-  // put the keyboard control where the inked one is
-  const px = innerHeight / 2 / hy, w = EYE * 1.25;
-  Object.assign($('kEye').style, { left: (hx - w) * px + 'px', top: (hy - peb.y - w) * px + 'px', width: 2 * w * px + 'px', height: 2 * w * px + 'px' });
+  zoomTo(view.z, 0, 0);
 }
 function draw() {
   for (let k = 0; k < GW * GH; k++) { sheetData[k * 4] = ux[k]; sheetData[k * 4 + 1] = uy[k]; sheetData[k * 4 + 2] = uz[k]; }
@@ -1156,7 +1220,7 @@ function draw() {
   const { p, u } = prog;
   gl.viewport(0, 0, canvas.width, canvas.height);
   gl.useProgram(p);
-  gl.uniform2f(u.uHalf, hx, hy); gl.uniform1i(u.uFelt, 0); gl.uniform1i(u.uFeltSlope, 5); gl.uniform1i(u.uPelt, 1); gl.uniform1i(u.uInkBack, 2); gl.uniform1i(u.uBrown, 4); gl.uniform1i(u.uBlood, 6); gl.uniform1i(u.uDice, 3);
+  gl.uniform2f(u.uHalf, hx, hy); gl.uniform2f(u.uMid, view.x, view.y); gl.uniform1i(u.uFelt, 0); gl.uniform1i(u.uFeltSlope, 5); gl.uniform1i(u.uPelt, 1); gl.uniform1i(u.uInkBack, 2); gl.uniform1i(u.uBrown, 4); gl.uniform1i(u.uBlood, 6); gl.uniform1i(u.uDice, 3);
   gl.uniform3f(u.uEye, 0, -EYE_Y, EYE); gl.uniform1f(u.uInkPx, INK / (2 * SPAN * EYE));
   gl.uniformMatrix3fv(u.uTurn, false, peb.m); gl.uniform3f(u.uBody, ...peb.size); gl.uniform3f(u.uSeat, 0, peb.y, 0); gl.uniform1f(u.uSide, peb.sheet); gl.uniform1f(u.uPx, 2 * hy / canvas.height); gl.uniform1f(u.uFlush, flush); gl.uniform1f(u.uPupil, orb.pupil);
   const lids = u => { gl.uniform3f(u.uBall, ...ball()); gl.uniform3f(u.uLid, orb.up, orb.low, orb.tight); gl.uniformMatrix3fv(u.uLook, false, orb.look); };
@@ -1164,7 +1228,7 @@ function draw() {
   gl.bindVertexArray(flat); gl.drawArrays(gl.TRIANGLES, 0, 3);
   if (LASH > 0) {                         // lashes, wherever the skin does not hide them
   const l = lashProg.u; gl.useProgram(lashProg.p); lids(l);
-  gl.uniformMatrix3fv(l.uTurn, false, peb.m); gl.uniform3f(l.uSeat, 0, peb.y, 0); gl.uniform2f(l.uHalf, hx, hy); gl.uniform1f(l.uPx, 2 * hy / canvas.height);
+  gl.uniformMatrix3fv(l.uTurn, false, peb.m); gl.uniform3f(l.uSeat, 0, peb.y, 0); gl.uniform2f(l.uHalf, hx, hy); gl.uniform2f(l.uMid, view.x, view.y); gl.uniform1f(l.uPx, 2 * hy / canvas.height);
   gl.depthFunc(gl.LESS); gl.depthMask(false); gl.enable(gl.BLEND); gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
   gl.bindVertexArray(lashes); gl.drawArrays(gl.TRIANGLES, 0, lashCount);
   }
@@ -1173,6 +1237,12 @@ function draw() {
 
 // ---------------------------------------------------------------- keyboard and buttons
 $('kEye').onclick = () => { toggle(); };
+$('in').onclick = () => zoomBy(1.6);
+$('out').onclick = () => zoomBy(1 / 1.6);
+addEventListener('keydown', e => {
+  if (e.ctrlKey || e.metaKey || e.altKey) return;
+  const k = { '+': 1.6, '=': 1.6, '-': 1 / 1.6, '0': 0.01 }[e.key]; if (k) zoomBy(k);
+});
 $('flip').onclick = () => { turnOver(); };
 $('kEye').onkeydown = e => { const way = { ArrowLeft: -1, ArrowRight: 1 }[e.key]; if (way) { e.preventDefault(); turnOver(way); } };
 
@@ -1210,6 +1280,7 @@ function frame(now) {
   if (gap <= 0) return;
   owed = Math.min(owed + gap, 0.10);
   while (owed >= STEP) { step(STEP); owed -= STEP; }
+  moveView(Math.min(gap, 0.1));
   draw();
   keepPace(gap);
 }
