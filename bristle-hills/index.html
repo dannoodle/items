@@ -1,0 +1,769 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Silicone bristle hills</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #b52a20; }
+  canvas {
+    position: fixed; inset: 0; width: 100%; height: 100%; display: block;
+    cursor: none; touch-action: none; user-select: none; -webkit-user-select: none;
+  }
+  #hint {
+    position: fixed; left: 50%; bottom: max(24px, env(safe-area-inset-bottom)); transform: translateX(-50%);
+    box-sizing: border-box; width: max-content; max-width: calc(100% - 32px);
+    margin: 0; padding: 9px 18px; border-radius: 22px; text-align: center; pointer-events: none;
+    font: 15px/1.5 ui-rounded, "Avenir Next", system-ui, sans-serif;
+    color: #fff1ea; background: #4a0d0c; transition: opacity 1.2s;
+  }
+  #hint.gone { opacity: 0; }
+</style>
+</head>
+<body>
+<canvas id="c" aria-label="Rolling hills and valleys covered in soft silicone bristles, bending and springing back as you touch them, with a steel ball that rolls downhill"></canvas>
+<p id="hint">Stroke the hills. Click to twang them. Hold to press in. Push the ball uphill and let it roll.</p>
+
+<script>
+'use strict';
+// ---------------------------------------------------------------- tunables
+const SPACING   = 0.060;  // distance between bristles (the view is roughly 3.2 x 2 units)
+const RADIUS    = 0.028; // bristle radius at the root
+const TAPER     = 0.55;   // tip radius as a fraction of the root's
+const STIFF     = 1000;    // springiness: higher snaps back faster
+const DAMP      = 0.21;   // 0 = twangs for ever, 1 = no twang at all
+const TOUCH_R   = 0.15;  // size of the fingertip when stroking
+const PRESS_R   = 0.235;  // and when pressed right in
+const BALL_R    = 0.15;
+const ROLL_AFTER = 5;     // seconds of stillness before the ball wanders
+const MAX_BEND  = 1.9;    // radians at the tip
+const GRAVITY   = 2.4;    // how eagerly the ball rolls downhill
+const TILT      = 0.68;   // camera lean from straight overhead, in radians
+const DIST      = 3.1;    // camera distance
+const LENGTH    = 0.180;  // bristle length on level ground
+const CREST     = 0.055;  // extra length on hilltops, where bristles fan apart
+const CROWD     = 0.36;   // in a hollow, tips may close up by this fraction of the root spacing
+// the landscape: a sum of waves, each [height, x frequency, y frequency, phase]
+const WAVES = [
+  [0.110,  2.9,  1.3, 0.6],
+  [0.100, -1.5,  3.1, 2.0],
+  [0.060,  3.6, -2.9, 4.1],
+  [0.030,  5.2,  2.6, 1.2],
+  [0.026, -2.2,  5.6, 5.0],
+];
+
+const canvas = document.getElementById('c');
+const hint = document.getElementById('hint');
+const gl = canvas.getContext('webgl2', { alpha: false, antialias: true, powerPreference: 'high-performance' });
+const calm = matchMedia('(prefers-reduced-motion: reduce)');
+
+const clamp = (x, a, b) => x < a ? a : x > b ? b : x;
+const smooth = (a, b, x) => { x = clamp((x - a) / (b - a), 0, 1); return x * x * (3 - 2 * x); };
+
+// ---------------------------------------------------------------- the landscape
+const height = (x, y) => { let h = 0; for (const [a, k, l, f] of WAVES) h += a * Math.sin(k * x + l * y + f); return h; };
+// height, slope, surface normal, and how sharply the ground curves
+function ground(x, y) {
+  let h = 0, p = 0, q = 0, xx = 0, xy = 0, yy = 0;
+  for (const [a, k, l, f] of WAVES) {
+    const s = a * Math.sin(k * x + l * y + f), c = a * Math.cos(k * x + l * y + f);
+    h += s; p += k * c; q += l * c; xx -= k * k * s; xy -= k * l * s; yy -= l * l * s;
+  }
+  // principal curvatures = rate of change of surface angle; positive is a hollow
+  const g = 1 + p * p + q * q, w = Math.sqrt(g);
+  const mean = ((1 + q * q) * xx - 2 * p * q * xy + (1 + p * p) * yy) / (2 * g * w);
+  const gauss = (xx * yy - xy * xy) / (g * g);
+  const hollow = mean + Math.sqrt(Math.max(0, mean * mean - gauss));
+  return { h, p, q, nx: -p / w, ny: -q / w, nz: 1 / w, mean, hollow };
+}
+// Neighbouring tips end up (1 - curvature * length) root spacings apart, so in a
+// hollow the length is held to CROWD / curvature. Hilltops fan out and can grow longer.
+function bristleLength(g) {
+  const free = LENGTH + CREST * smooth(0, 2.5, -g.mean);
+  if (g.hollow <= 0) return free;
+  return Math.pow(Math.pow(free, -4) + Math.pow(g.hollow / CROWD, 4), -0.25);
+}
+
+// ---------------------------------------------------------------- shaders
+const LIGHT = [-0.470, 0.500, 0.727];
+const glf = x => x.toFixed(4);
+const HEAD = `#version 300 es
+precision highp float;
+precision highp sampler2DShadow;
+const vec3 L = vec3(${LIGHT.map(glf)});   // towards the light
+const float BALL_R = ${glf(BALL_R)};
+uniform mat4 uView;                       // the camera, or the light when casting shadows
+// height, slope x, slope y, and how hollow the ground is
+vec4 land(vec2 p) {
+  vec4 g = vec4(0); float t;
+  ${WAVES.map(([a, k, l, f]) => `t = ${glf(k)} * p.x + ${glf(l)} * p.y + ${glf(f)};
+  g += ${glf(a)} * vec4(sin(t), ${glf(k)} * cos(t), ${glf(l)} * cos(t), ${glf(-(k * k + l * l) / 2)} * sin(t));`).join('\n  ')}
+  return g;
+}
+`;
+
+const BRISTLE_VS = HEAD + `
+layout(location=0) in vec3 aRing;    // position along the spine, cap angle, 1 = cap
+layout(location=1) in float aAng;
+layout(location=2) in vec4 iRoot;    // x, y, z, length
+layout(location=3) in vec4 iUp;      // surface normal, hollowness
+layout(location=4) in vec4 iBend;    // mid xy, tip xy, in the plane of the surface
+out vec3 vP, vN;
+out float vS, vOpen;
+
+// frame that tips straight up over to t without twisting
+mat3 lean(vec3 t) {
+  float q = 1.0 / (1.0 + t.z);
+  return mat3(1.0 - t.x*t.x*q, -t.x*t.y*q, -t.x,  -t.x*t.y*q, 1.0 - t.y*t.y*q, -t.y,  t);
+}
+vec3 dir(float s) {
+  vec2 a = mix(iBend.xy, iBend.zw, s) * s * (1.6 - 0.6 * s);
+  float m = length(a);
+  if (m < 1e-4) return vec3(0, 0, 1);
+  float k = min(m, ${MAX_BEND.toFixed(2)});
+  return vec3(a / m * sin(k), cos(k));
+}
+void main() {
+  float s = aRing.x;
+  mat3 F = lean(iUp.xyz);
+  vec3 p = vec3(0);
+  const int N = 9;                      // walk up the spine, so length is preserved
+  float ds = s / float(N);
+  for (int i = 0; i < N; i++) p += dir((float(i) + 0.5) * ds) * ds * iRoot.w;
+  mat3 B = F * lean(dir(s));
+  vec3 T = B[2], R = B[0] * cos(aAng) + B[1] * sin(aAng);
+  p = iRoot.xyz + F * p;
+  float r = ${RADIUS.toFixed(4)};
+  float sunk = r * ${TAPER.toFixed(3)} - (p.z - land(p.xy).x) * iUp.z;
+  p += iUp.xyz * max(sunk, 0.0) * smoothstep(0.1, 0.35, s);  // lie on the ground, not in it
+  if (aRing.z > 0.5) {
+    vN = R * cos(aRing.y) + T * sin(aRing.y);
+    p += vN * r * ${TAPER.toFixed(3)};
+  } else {
+    float flare = exp(-s * 16.0);       // moulded fillet where it meets the mat
+    vN = normalize(R + T * (0.05 + flare * 1.6));
+    p += R * r * (mix(1.0, ${TAPER.toFixed(3)}, s) + 0.42 * flare);
+  }
+  float up = dot(p - iRoot.xyz, iUp.xyz);
+  vP = p; vS = s;
+  vOpen = smoothstep(-0.01, min(0.16, iRoot.w * 0.92), up) * (1.0 - 0.28 * iUp.w);
+  gl_Position = uView * vec4(p, 1);
+}`;
+
+const SHADE = `
+uniform sampler2DShadow uShadow;
+uniform vec3 uBall, uEye, uLightHalf;
+uniform mat4 uLight;
+uniform vec2 uRes;
+out vec4 o;
+vec3 toEye(vec3 p) { return normalize(uEye - p); }
+float shadow(vec3 p) {
+  vec3 q = (uLight * vec4(p, 1)).xyz * 0.5 + 0.5;
+  float ref = q.z - 0.0075 / uLightHalf.z, sum = 0.0;
+  vec2 uv = q.xy, e = 0.006 / uLightHalf.xy;
+  for (int i = 0; i < 9; i++)
+    sum += texture(uShadow, vec3(uv + e * vec2(float(i % 3) - 1.0, float(i / 3) - 1.0), ref));
+  return sum / 9.0;
+}
+// coloured by altitude like a relief map: raspberry hollows, coral slopes, apricot tops
+vec3 pigment(vec3 p) {
+  vec3 c = mix(vec3(0.72, 0.045, 0.20), vec3(0.90, 0.145, 0.085), smoothstep(-0.24, 0.06, p.z));
+  return mix(c, vec3(0.98, 0.335, 0.15), smoothstep(0.04, 0.44, p.z));
+}
+// soft contact darkening beneath the ball
+float ballShade(vec3 p) {
+  vec3 d = uBall - p; float q = dot(d, d);
+  return 1.0 - 0.80 * smoothstep(-0.35, 0.9, d.z / sqrt(q)) * min(1.0, BALL_R * BALL_R / q);
+}
+vec3 finish(vec3 c, vec3 p) {
+  vec2 q = gl_FragCoord.xy / uRes * 2.0 - 1.0;
+  c *= 1.08 - 0.20 * dot(q, q);
+  c = c * (1.0 + c * 0.12) / (1.0 + c * 0.55);
+  c = pow(c, vec3(1.0 / 2.2));
+  return c + (fract(sin(dot(gl_FragCoord.xy, vec2(12.9898, 78.233))) * 43758.5453) - 0.5) / 255.0;
+}
+// Rubber: light soaks in and spreads (red furthest), under a broad satin sheen
+vec3 silicone(vec3 p, vec3 n, float open, float thin) {
+  vec3 base = pigment(p);
+  float sh = shadow(p), dl = dot(n, L);
+  vec3 soak = vec3(0.55, 0.22, 0.18) + 0.40 * thin;
+  vec3 dif = max((dl + soak) / (1.0 + soak), 0.0);
+  dif *= mix(vec3(0.30, 0.13, 0.12), vec3(1), sh);
+  float sky = (0.55 + 0.45 * n.z) * mix(0.22, 1.0, open);
+  vec3 c = base * dif * mix(0.45, 1.0, open) * 1.45;
+  c += base * vec3(0.52, 0.50, 0.58) * sky;
+  c += base * base * vec3(0.34, 0.2, 0.2) * (1.0 - open);      // light bouncing between bristles
+  c += base * vec3(0.30, 0.12, 0.10) * thin * thin;            // thin tips let light through
+  vec3 eye = toEye(p), h = normalize(L + eye);
+  float nh = max(dot(n, h), 0.0);
+  c += (pow(nh, 14.0) * 0.15 + pow(nh, 70.0) * 0.20) * mix(0.15, 1.0, sh) * open;
+  c += mix(base, vec3(1), 0.12) * pow(1.0 - clamp(dot(n, eye), 0.0, 1.0), 4.0) * 0.16 * open;
+  return c * ballShade(p);
+}
+`;
+
+const BRISTLE_FS = HEAD + `
+in vec3 vP, vN; in float vS, vOpen;
+` + SHADE + `
+void main() {
+  o = vec4(finish(silicone(vP, normalize(vN), vOpen, smoothstep(0.45, 1.0, vS)), vP), 1);
+}`;
+
+const MAT_VS = HEAD + `
+layout(location=0) in vec2 aUV;
+uniform vec4 uBox;
+out vec2 vQ;
+void main() {
+  vQ = mix(uBox.xy, uBox.zw, aUV);
+  gl_Position = uView * vec4(vQ, land(vQ).x, 1);
+}`;
+const MAT_FS = HEAD + `
+in vec2 vQ;
+` + SHADE + `
+void main() {
+  vec4 g = land(vQ);
+  vec3 p = vec3(vQ, g.x);
+  float open = 0.13 + 0.10 * smoothstep(0.0, 3.0, -g.w);     // hilltops part to let light in
+  o = vec4(finish(silicone(p, normalize(vec3(-g.yz, 1)), open, 0.0), p), 1);
+}`;
+
+const BALL_VS = HEAD + `
+layout(location=0) in vec3 aN;
+uniform vec3 uBall;
+out vec3 vP, vN;
+void main() { vN = aN; vP = uBall + aN * BALL_R; gl_Position = uView * vec4(vP, 1); }`;
+const BALL_FS = HEAD + `
+in vec3 vP, vN;
+` + SHADE + `
+// satin steel: a softbox above, the bristles all around
+void main() {
+  vec3 n = normalize(vN), eye = toEye(vP), r = reflect(-eye, n);
+  vec3 c = mix(vec3(0.95, 0.66, 0.62), vec3(0.17, 0.14, 0.17), smoothstep(0.0, 0.9, r.z));
+  vec3 X = normalize(cross(vec3(0, 1, 0), L)), Y = cross(L, X);
+  vec2 b = vec2(dot(r, X), dot(r, Y)) / max(dot(r, L), 0.01);
+  vec2 e = smoothstep(vec2(0.52, 0.40), vec2(0.34, 0.24), abs(b));
+  c += vec3(2.6, 2.5, 2.4) * e.x * e.y * step(0.0, dot(r, L));
+  // the reflected mat: bright tips near the horizon, dark crevices closer in
+  vec3 mat = pigment(vP + vec3(r.xy * 0.25, -0.12)) * mix(1.0, 0.10, smoothstep(0.0, 0.85, -r.z));
+  mat *= 0.65 + 0.35 * smoothstep(-0.8, 0.8, dot(r.xy, L.xy) * -1.4);
+  c = mix(c, mat, smoothstep(0.16, -0.12, r.z));
+  c *= mix(vec3(0.80, 0.80, 0.83), vec3(1), pow(1.0 - clamp(dot(n, eye), 0.0, 1.0), 4.0));
+  o = vec4(finish(c, vP), 1);
+}`;
+
+function program(vs, fs) {
+  const p = gl.createProgram();
+  for (const [type, src] of [[gl.VERTEX_SHADER, vs], [gl.FRAGMENT_SHADER, fs]]) {
+    const s = gl.createShader(type);
+    gl.shaderSource(s, src); gl.compileShader(s);
+    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
+    gl.attachShader(p, s);
+  }
+  gl.linkProgram(p);
+  if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p));
+  const u = {};
+  for (let i = gl.getProgramParameter(p, gl.ACTIVE_UNIFORMS); i--;) {
+    const n = gl.getActiveUniform(p, i).name;
+    u[n] = gl.getUniformLocation(p, n);
+  }
+  return { p, u };
+}
+
+// ---------------------------------------------------------------- the mat
+let hx = 1.6, hy = 1;            // half extents of the view at the mat
+let count = 0;
+let root, up, bend, vel, tip, acc, asleep, pairs, box, viewM, lightM, lightHalf;
+const EYE = [0, -DIST * Math.sin(TILT), DIST * Math.cos(TILT)];
+// where a point lands on screen, -1 to 1 each way
+function toScreen(x, y, z) {
+  const dy = y - EYE[1], dz = z - EYE[2], st = Math.sin(TILT), ct = Math.cos(TILT);
+  const w = (dy * st - dz * ct) / DIST;
+  return [x / w / hx, (dy * ct + dz * st) / w / hy];
+}
+// and back: the spot on the bristle tips under a point on screen
+function pick(sx, sy) {
+  const st = Math.sin(TILT), ct = Math.cos(TILT);
+  const d = [sx * hx, sy * hy * ct + DIST * st, sy * hy * st - DIST * ct];
+  const over = t => EYE[2] + d[2] * t - height(d[0] * t, EYE[1] + d[1] * t) - 0.13;
+  let a = 0.4, b = a;
+  while (b < 4 && over(b) > 0) { a = b; b += 0.02; }
+  for (let i = 0; i < 12; i++) { const m = (a + b) / 2; if (over(m) > 0) a = m; else b = m; }
+  return [d[0] * b, EYE[1] + d[1] * b];
+}
+function aim() {
+  const st = Math.sin(TILT), ct = Math.cos(TILT), n = 1, f = 9, A = (f + n) / (f - n), B = -2 * f * n / (f - n);
+  const sy = DIST / hy;
+  viewM = new Float32Array([DIST / hx, 0, 0, 0,  0, ct * sy, st * A, st,  0, st * sy, -ct * A, -ct,  0, 0, DIST * A + B, DIST]);
+  // the light sees everything the camera does
+  const [lx, ly, lz] = LIGHT, m = Math.hypot(lx, lz);
+  const axes = [[lz / m, 0, -lx / m], [-lx * ly / m, m, -ly * lz / m], [-lx, -ly, -lz]];
+  lightM = new Float32Array(16); lightM[15] = 1; lightHalf = [];
+  axes.forEach((u, r) => {
+    let lo = 1e9, hi = -1e9;
+    for (let i = 0; i < count; i++) {
+      const v = u[0] * root[i * 4] + u[1] * root[i * 4 + 1] + u[2] * root[i * 4 + 2];
+      lo = Math.min(lo, v); hi = Math.max(hi, v);
+    }
+    const half = (hi - lo) / 2 + 0.36;
+    lightHalf.push(half);
+    for (let c = 0; c < 3; c++) lightM[c * 4 + r] = u[c] / half;
+    lightM[12 + r] = -(hi + lo) / 2 / half;
+  });
+}
+
+function mould() {
+  const row = SPACING * Math.sqrt(3) / 2;
+  const roots = [], ups = [], links = [], index = new Map();
+  const J0 = Math.floor(-(hy * 1.6 + 0.5) / row), J1 = Math.ceil((hy * 2.8 + 0.6) / row), I = Math.ceil(hx * 2.1 / SPACING);
+  box = [1e9, 1e9, -1e9, -1e9];
+  for (let j = J0; j <= J1; j++) for (let i = -I; i <= I; i++) {
+    const odd = Math.abs(j) % 2, x = (i + odd * 0.5) * SPACING, y = j * row, g = ground(x, y);
+    const [sx, sy] = toScreen(x, y, g.h);
+    if (Math.abs(sx) > 1 + 0.22 / hx || Math.abs(sy) > 1 + 0.24 / hy) continue;   // off screen
+    const k = roots.length / 4;
+    index.set(j * 4096 + i, k);
+    roots.push(x, y, g.h, bristleLength(g));
+    ups.push(g.nx, g.ny, g.nz, smooth(0, 4, g.mean));
+    box = [Math.min(box[0], x), Math.min(box[1], y), Math.max(box[2], x), Math.max(box[3], y)];
+    for (const n of [j * 4096 + i - 1, (j - 1) * 4096 + i - 1 + odd, (j - 1) * 4096 + i + odd])
+      if (index.has(n)) links.push(index.get(n), k);
+  }
+  count = roots.length / 4;
+  root = new Float32Array(roots); up = new Float32Array(ups); pairs = new Uint32Array(links);
+  bend = new Float32Array(count * 4);       // mid x, y, tip x, y
+  vel = new Float32Array(count * 4);
+  tip = new Float32Array(count * 3); acc = new Float32Array(count * 3);
+  asleep = new Uint8Array(count);           // 1 = standing still, so not worth simulating
+  aim();
+}
+
+// ---------------------------------------------------------------- fingers
+const HOLD = 0.16;
+const fingers = new Map();       // one per pointer, so several touches work at once
+let rings = [], time = 0, lastTouch = 0, touched = false;
+
+function place(e) {
+  const [x, y] = pick(e.clientX / innerWidth * 2 - 1, 1 - e.clientY / innerHeight * 2);
+  let f = fingers.get(e.pointerId);
+  if (!f || f.gone) {
+    f = { x, y, vx: 0, vy: 0, r: 0, press: 0, down: false, since: 0, gone: false };
+    fingers.set(e.pointerId, f);
+  }
+  f.tx = x; f.ty = y; lastTouch = time;
+  if (!touched) { touched = true; setTimeout(() => hint.classList.add('gone'), 5000); }
+  return f;
+}
+canvas.addEventListener('pointermove', e => place(e));
+canvas.addEventListener('pointerdown', e => {
+  const f = place(e);
+  f.down = true; f.since = time;
+  try { canvas.setPointerCapture(e.pointerId); } catch {}
+});
+function release(e, cancelled) {
+  const f = fingers.get(e.pointerId);
+  if (!f) return;
+  if (f.down && !cancelled && time - f.since <= HOLD) ring(f.tx, f.ty, 1);
+  f.down = false; lastTouch = time;
+  if (e.pointerType !== 'mouse' || cancelled) f.gone = true;
+}
+function ring(x, y, power) {
+  rings.push({ x, y, t: 0, power });
+  if (rings.length > 6) rings.shift();
+}
+canvas.addEventListener('pointerup', e => release(e, false));
+canvas.addEventListener('pointercancel', e => release(e, true));
+canvas.addEventListener('pointerleave', e => { const f = fingers.get(e.pointerId); if (f && !f.down) f.gone = true; });
+canvas.addEventListener('contextmenu', e => e.preventDefault());
+
+function moveFingers(dt) {
+  for (const [id, f] of fingers) {
+    const ease = 1 - Math.exp(-dt * 38), mx = (f.tx - f.x) * ease, my = (f.ty - f.y) * ease;
+    f.x += mx; f.y += my; f.vx = mx / dt; f.vy = my / dt;
+    const g = ground(f.x, f.y), h = bristleLength(g) * 0.85;
+    f.cx = f.x + g.nx * h; f.cy = f.y + g.ny * h; f.cz = g.h + g.nz * h;
+    f.vz = g.p * f.vx + g.q * f.vy;
+    const pressing = f.down && time - f.since > HOLD;
+    // sinks in slowly, pulls out fast
+    f.press += ((pressing ? 1 : 0) - f.press) * (1 - Math.exp(-dt * (pressing ? 7 : 45)));
+    const want = f.gone ? 0 : TOUCH_R + (PRESS_R - TOUCH_R) * f.press;
+    f.r += (want - f.r) * (1 - Math.exp(-dt * (want > f.r ? 16 : 45)));
+    if (f.gone && f.r < 0.004) fingers.delete(id);
+  }
+}
+
+// ---------------------------------------------------------------- the ball
+// x, y is the ground it rests on; cx, cy, cz its centre
+const ball = { x: 0.35, y: 0.1, cx: 0, cy: 0, cz: 0, vx: 0, vy: 0, vz: 0, r: BALL_R, dir: 2.4 };
+function roll(dt) {
+  const idle = time - lastTouch > ROLL_AFTER && !calm.matches;
+  let g = ground(ball.x, ball.y);
+  const pull = GRAVITY * (idle ? 0.35 : 1) * g.nz * g.nz;     // downhill
+  ball.vx -= g.p * pull * dt; ball.vy -= g.q * pull * dt;
+  const [sx, sy] = toScreen(ball.cx, ball.cy, ball.cz);
+  for (const f of fingers.values()) {
+    const dx = ball.x - f.x, dy = ball.y - f.y, d = Math.hypot(dx, dy) + 1e-4;
+    const pen = f.r * 0.8 + BALL_R * 0.75 - d;
+    if (pen > 0) { ball.vx += dx / d * pen * 420 * dt; ball.vy += dy / d * pen * 420 * dt; }
+  }
+  if (idle) {
+    // left alone, it wanders, turning back before it reaches the edge
+    const out = Math.max(Math.abs(sx), Math.abs(sy));
+    let turn = Math.atan2(-ball.y, -ball.x) - ball.dir;
+    turn = Math.atan2(Math.sin(turn), Math.cos(turn));
+    ball.dir += (0.7 * Math.sin(time * 0.43) + turn * 2.5 * smooth(0.5, 0.85, out)) * dt;
+    ball.vx += Math.cos(ball.dir) * 1.15 * dt; ball.vy += Math.sin(ball.dir) * 1.15 * dt;
+  }
+  const v = Math.hypot(ball.vx, ball.vy), drag = Math.exp(-dt * (1.5 + 0.35 * v + 3 * smooth(0.12, 0, v)));
+  ball.vx *= drag; ball.vy *= drag;
+  const cap = Math.min(1, 4 / (v || 1));
+  ball.x += ball.vx * cap * dt; ball.y += ball.vy * cap * dt;
+  // an unseen cushion keeps it on screen
+  const X = 1 - BALL_R / hx, Y = 1 - BALL_R / hy;
+  if (Math.abs(sx) > X) ball.vx -= Math.sign(sx) * (Math.abs(sx) - X) * 400 * dt;
+  if (Math.abs(sy) > Y) ball.vy -= Math.sign(sy) * (Math.abs(sy) - Y) * 400 * dt;
+  g = ground(ball.x, ball.y);
+  const lift = BALL_R + 0.3 * bristleLength(g);              // sunk into the bristles
+  ball.cx = ball.x + g.nx * lift; ball.cy = ball.y + g.ny * lift; ball.cz = g.h + g.nz * lift;
+  ball.vz = g.p * ball.vx + g.q * ball.vy;
+}
+
+// ---------------------------------------------------------------- bristles
+const WAVE = 2.3, WAVE_W = 0.075;
+// is anything about to move this sleeping bristle: a neighbour, a finger, the ball or a twang?
+function disturbed(i, solid) {
+  const t = i * 3, b = i * 4;
+  if (acc[t] || acc[t + 1] || acc[t + 2]) return true;
+  for (const s of solid) {
+    const x = tip[t] - s.cx, y = tip[t + 1] - s.cy, z = tip[t + 2] - s.cz;
+    if (x * x + y * y + z * z <= 0.16) return true;
+  }
+  for (const r of rings) {
+    const x = root[b] - r.x, y = root[b + 1] - r.y;
+    if (Math.abs(Math.sqrt(x * x + y * y) - r.t * WAVE) <= WAVE_W * 2.5 + 0.001) return true;
+  }
+  return false;
+}
+function step(dt) {
+  time += dt;
+  moveFingers(dt);
+  roll(dt);
+  for (const r of rings) {
+    r.t += dt;
+    const dx = ball.x - r.x, dy = ball.y - r.y, d = Math.hypot(dx, dy) + 1e-4;
+    if (!r.hit && d < r.t * WAVE + BALL_R * 0.5) {        // a twang bumps the ball along once
+      r.hit = true;
+      const kick = r.power * 1.5 * Math.exp(-d * 1.3);
+      ball.vx += dx / d * kick; ball.vy += dy / d * kick;
+    }
+  }
+  rings = rings.filter(r => r.t < 1.8);
+
+  // where each tip is now; bends are measured in the plane of the ground beneath
+  for (let i = 0; i < count; i++) {
+    if (asleep[i]) continue;
+    const b = i * 4, t = i * 3, ex = (bend[b] + bend[b + 2]) * 0.5, ey = (bend[b + 1] + bend[b + 3]) * 0.5;
+    const m2 = ex * ex + ey * ey, m = Math.sqrt(m2), h = root[b + 3];
+    const g = h * 1.2 * (m2 < 0.01 ? 0.5 : (1 - Math.cos(m)) / m2), z = h * (m2 < 0.01 ? 1 : Math.sin(m) / m);
+    const nx = up[b], ny = up[b + 1], nz = up[b + 2], u = ex * g, v = ey * g, q = (u * nx + v * ny) / (1 + nz);
+    tip[t] = root[b] + u - nx * q + nx * z;
+    tip[t + 1] = root[b + 1] + v - ny * q + ny * z;
+    tip[t + 2] = root[b + 2] - u * nx - v * ny + nz * z;
+  }
+  acc.fill(0);
+  // tips can't pass through each other, so a pushed bristle leans on the next
+  const near = 2 * RADIUS * TAPER * 1.1, near2 = near * near;
+  for (let p = 0; p < pairs.length; p += 2) {
+    if (asleep[pairs[p]] && asleep[pairs[p + 1]]) continue;
+    const a = pairs[p] * 3, b = pairs[p + 1] * 3;
+    const dx = tip[b] - tip[a], dy = tip[b + 1] - tip[a + 1], dz = tip[b + 2] - tip[a + 2], d2 = dx * dx + dy * dy + dz * dz;
+    if (d2 >= near2 || d2 < 1e-10) continue;
+    const d = Math.sqrt(d2), f = (near - d) / d * 52000;
+    acc[a] -= dx * f; acc[a + 1] -= dy * f; acc[a + 2] -= dz * f;
+    acc[b] += dx * f; acc[b + 1] += dy * f; acc[b + 2] += dz * f;
+  }
+
+  const solid = [...fingers.values(), ball];
+  for (let i = 0; i < count; i++) {
+    if (asleep[i] && !disturbed(i, solid)) continue;
+    const b = i * 4, t = i * 3, h = root[b + 3], nx = up[b], ny = up[b + 1], nz = up[b + 2];
+    // short bristles are stiffer, so the hollows twang faster than the hilltops
+    const k1 = STIFF * Math.min(2, LENGTH / h), c1 = 2 * DAMP * Math.sqrt(k1), k2 = k1 * 2.4, c2 = 2 * (DAMP + 0.05) * Math.sqrt(k2);
+    // flatten a world direction into this bristle's own plane
+    let q = (acc[t] * nx + acc[t + 1] * ny) / (1 + nz) + acc[t + 2];
+    let ax = acc[t] - nx * q, ay = acc[t + 1] - ny * q, hold = 0, hvx = 0, hvy = 0;
+
+    for (const s of solid) {
+      const wx = tip[t] - s.cx, wy = tip[t + 1] - s.cy, wz = tip[t + 2] - s.cz;
+      if (wx * wx + wy * wy + wz * wz > 0.16 || Math.abs(wx * nx + wy * ny + wz * nz) > s.r + 0.06) continue;
+      q = (wx * nx + wy * ny) / (1 + nz) + wz;
+      const dx = wx - nx * q, dy = wy - ny * q, d2 = dx * dx + dy * dy;
+      if (d2 >= s.r * s.r) continue;
+      q = (s.vx * nx + s.vy * ny) / (1 + nz) + s.vz;
+      const svx = s.vx - nx * q, svy = s.vy - ny * q;
+      const d = Math.sqrt(d2) + 1e-4;
+      // once a bristle is bent flat it slips underneath, and springs up behind
+      const m = Math.hypot(bend[b], bend[b + 1]), grip = 1 - 0.85 * smooth(1.35, 1.8, m);
+      const f = (s.r - d) / h * 9000 * grip;
+      ax += dx / d * f; ay += dy / d * f;
+      // rubber is grippy: it is dragged along too
+      hold += 26 * grip; hvx += svx / h * 26 * grip; hvy += svy / h * 26 * grip;
+    }
+    for (const r of rings) {
+      const dx = root[b] - r.x, dy = root[b + 1] - r.y, d = Math.sqrt(dx * dx + dy * dy) + 1e-4;
+      const z = (d - r.t * WAVE) / WAVE_W;
+      if (z > 2.5 || z < -2.5) continue;
+      const f = r.power * 1050 * Math.exp(-z * z - d * 0.9);
+      ax += dx / d * f; ay += dy / d * f;
+    }
+
+    // two springs: the shaft wants to stand up, the tip whips after the shaft
+    let vx = vel[b], vy = vel[b + 1], wx = vel[b + 2], wy = vel[b + 3];
+    const q1 = 1 / (1 + (c1 + hold) * dt), q2 = 1 / (1 + (c2 + hold) * dt);
+    vx = (vx + (ax + hvx - k1 * bend[b]) * dt) * q1;
+    vy = (vy + (ay + hvy - k1 * bend[b + 1]) * dt) * q1;
+    wx = (wx + (ax + hvx + k2 * (bend[b] - bend[b + 2])) * dt) * q2;
+    wy = (wy + (ay + hvy + k2 * (bend[b + 1] - bend[b + 3])) * dt) * q2;
+    vel[b] = vx; vel[b + 1] = vy; vel[b + 2] = wx; vel[b + 3] = wy;
+    for (let c = b; c < b + 4; c += 2) {
+      let x = bend[c] + vel[c] * dt, y = bend[c + 1] + vel[c + 1] * dt;
+      const m = Math.sqrt(x * x + y * y);
+      if (m > MAX_BEND) {
+        x *= MAX_BEND / m; y *= MAX_BEND / m;
+        const out = (vel[c] * x + vel[c + 1] * y) / (MAX_BEND * MAX_BEND);
+        if (out > 0) { vel[c] -= out * x; vel[c + 1] -= out * y; }
+      }
+      bend[c] = x; bend[c + 1] = y;
+    }
+    asleep[i] = Math.abs(bend[b]) + Math.abs(bend[b + 1]) + Math.abs(bend[b + 2]) + Math.abs(bend[b + 3]) < 0.002
+      && Math.abs(vel[b]) + Math.abs(vel[b + 1]) + Math.abs(vel[b + 2]) + Math.abs(vel[b + 3]) < 0.02 ? 1 : 0;
+  }
+}
+
+// ---------------------------------------------------------------- drawing
+// Bristle meshes, finest first: rings up the spine, rings round the cap, sides
+const MESHES = [
+  [[0, 0.03, 0.07, 0.13, 0.22, 0.34, 0.46, 0.58, 0.7, 0.85, 1], 6, 18],
+  [[0, 0.06, 0.16, 0.36, 0.6, 0.8, 1], 3, 10],
+  [[0, 0.06, 0.16, 0.36, 0.6, 0.8, 1], 3, 8],
+  [[0, 0.1, 0.36, 0.68, 1], 2, 6],
+];
+// Quality levels, best first: which mesh to draw, which to cast shadows with,
+// shadow map size, physics steps per second, and sharpness
+const LEVELS = [
+  { mesh: 0, cast: 1, shadow: 2048, hz: 240, res: 1 },
+  { mesh: 1, cast: 3, shadow: 2048, hz: 240, res: 1 },
+  { mesh: 2, cast: 3, shadow: 1024, hz: 120, res: 1 },
+  { mesh: 2, cast: 3, shadow: 1024, hz: 120, res: 0.8 },
+  { mesh: 2, cast: 3, shadow: 1024, hz: 120, res: 0.64 },
+  { mesh: 2, cast: 3, shadow: 1024, hz: 120, res: 0.5 },
+];
+const WORST = LEVELS.length - 1;
+const phone = matchMedia('(pointer: coarse)').matches && Math.min(screen.width, screen.height) < 600;
+const weak = (navigator.hardwareConcurrency || 8) <= 4 || (navigator.deviceMemory || 8) <= 2;
+let level = weak ? 2 : phone ? 1 : 0;    // a first guess; tune() corrects it either way
+let prog, bristles, ballVao, matVao, matN, rootBuf, upBuf, bendBuf, ballN, shadowFb, shadowTex, shadowSize;
+
+// a (rows x sides) sheet of vertices stitched into triangles
+function mesh(rows, sides, vert, size) {
+  const verts = [], idx = [];
+  for (let j = 0; j < rows; j++) for (let i = 0; i <= sides; i++) {
+    verts.push(...vert(j, i / sides * Math.PI * 2));
+    if (j && i) {
+      const a = (j - 1) * (sides + 1) + i - 1, b = a + sides + 1;
+      idx.push(a, a + 1, b, a + 1, b + 1, b);
+    }
+  }
+  const vao = gl.createVertexArray();
+  gl.bindVertexArray(vao);
+  gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(verts), gl.STATIC_DRAW);
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, gl.createBuffer());
+  gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint16Array(idx), gl.STATIC_DRAW);
+  gl.enableVertexAttribArray(0);
+  gl.vertexAttribPointer(0, 3, gl.FLOAT, false, size * 4, 0);
+  return [vao, idx.length];
+}
+
+function initGL() {
+  prog = {
+    bristle: program(BRISTLE_VS, BRISTLE_FS), bristleCast: program(BRISTLE_VS, HEAD + 'void main() {}'),
+    ball: program(BALL_VS, BALL_FS), ballCast: program(BALL_VS, HEAD + 'void main() {}'),
+    mat: program(MAT_VS, MAT_FS),
+  };
+  rootBuf = gl.createBuffer(); upBuf = gl.createBuffer(); bendBuf = gl.createBuffer();
+  bristles = MESHES.map(([rings, cap, sides]) => {
+    const spine = rings.map(s => [s, 0, 0]);
+    for (let i = 0; i <= cap; i++) spine.push([1, Math.PI / 2 * i / cap, 1]);
+    const [vao, n] = mesh(spine.length, sides, (j, a) => [...spine[j], a], 4);
+    gl.enableVertexAttribArray(1);
+    gl.vertexAttribPointer(1, 1, gl.FLOAT, false, 16, 12);
+    [rootBuf, upBuf, bendBuf].forEach((buf, i) => {       // one per bristle, shared by every mesh
+      gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+      gl.enableVertexAttribArray(2 + i);
+      gl.vertexAttribPointer(2 + i, 4, gl.FLOAT, false, 0, 0);
+      gl.vertexAttribDivisor(2 + i, 1);
+    });
+    return { vao, n };
+  });
+  [ballVao, ballN] = mesh(49, 96, (j, a) => {
+    const t = j / 48 * Math.PI;
+    return [Math.sin(t) * Math.cos(a), Math.sin(t) * Math.sin(a), Math.cos(t)];
+  }, 3);
+  [matVao, matN] = mesh(161, 200, (j, a) => [a / Math.PI / 2, j / 160, 0], 3);
+  gl.bindVertexArray(null);
+
+  shadowFb = gl.createFramebuffer();
+  shadowTex = null; shadowSize = 0;
+  gl.enable(gl.DEPTH_TEST);
+}
+
+function sizeShadow() {
+  const size = LEVELS[level].shadow;
+  if (size === shadowSize) return;
+  shadowSize = size;
+  gl.deleteTexture(shadowTex);
+  shadowTex = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D, shadowTex);
+  gl.texStorage2D(gl.TEXTURE_2D, 1, gl.DEPTH_COMPONENT24, size, size);
+  for (const [k, v] of [['MIN_FILTER', 'LINEAR'], ['MAG_FILTER', 'LINEAR'], ['WRAP_S', 'CLAMP_TO_EDGE'], ['WRAP_T', 'CLAMP_TO_EDGE'],
+                        ['COMPARE_MODE', 'COMPARE_REF_TO_TEXTURE'], ['COMPARE_FUNC', 'LEQUAL']])
+    gl.texParameteri(gl.TEXTURE_2D, gl['TEXTURE_' + k], gl[v]);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, shadowFb);
+  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.TEXTURE_2D, shadowTex, 0);
+  gl.drawBuffers([gl.NONE]);
+}
+
+function sizeCanvas() {
+  const dpr = Math.min(devicePixelRatio || 1, phone ? 1.5 : 2) * LEVELS[level].res;
+  const w = Math.max(1, Math.round(innerWidth * dpr)), h = Math.max(1, Math.round(innerHeight * dpr));
+  if (canvas.width !== w) canvas.width = w;
+  if (canvas.height !== h) canvas.height = h;
+}
+
+function layout() {
+  const asp = innerWidth / innerHeight;
+  // small screens show a smaller patch, so the bristles stay a good size
+  const area = 1.6 * clamp(innerWidth * innerHeight / 9e5, 0.4, 1.25);
+  hx = Math.sqrt(area * asp); hy = Math.sqrt(area / asp);
+  fingers.clear(); rings = [];
+  mould(); sizeCanvas(); sizeShadow();
+  gl.bindBuffer(gl.ARRAY_BUFFER, rootBuf);
+  gl.bufferData(gl.ARRAY_BUFFER, root, gl.STATIC_DRAW);
+  gl.bindBuffer(gl.ARRAY_BUFFER, upBuf);
+  gl.bufferData(gl.ARRAY_BUFFER, up, gl.STATIC_DRAW);
+  gl.bindBuffer(gl.ARRAY_BUFFER, bendBuf);
+  gl.bufferData(gl.ARRAY_BUFFER, bend, gl.DYNAMIC_DRAW);
+}
+
+function use(pr, casting) {
+  const u = pr.u;
+  gl.useProgram(pr.p);
+  gl.uniformMatrix4fv(u.uView, false, casting ? lightM : viewM);
+  if (u.uLight) gl.uniformMatrix4fv(u.uLight, false, lightM);
+  if (u.uLightHalf) gl.uniform3fv(u.uLightHalf, lightHalf);
+  if (u.uEye) gl.uniform3fv(u.uEye, EYE);
+  if (u.uRes) gl.uniform2f(u.uRes, canvas.width, canvas.height);
+  if (u.uBox) gl.uniform4f(u.uBox, box[0] - 0.3, box[1] - 0.3, box[2] + 0.3, box[3] + 0.3);
+  if (u.uBall) gl.uniform3f(u.uBall, ball.cx, ball.cy, ball.cz);
+  if (u.uShadow) gl.uniform1i(u.uShadow, 0);
+}
+function drawSolids(bristle, sphere, casting) {
+  use(bristle, casting);
+  const { vao, n } = bristles[LEVELS[level][casting ? 'cast' : 'mesh']];
+  gl.bindVertexArray(vao);
+  gl.drawElementsInstanced(gl.TRIANGLES, n, gl.UNSIGNED_SHORT, 0, count);
+  use(sphere, casting);
+  gl.bindVertexArray(ballVao);
+  gl.drawElements(gl.TRIANGLES, ballN, gl.UNSIGNED_SHORT, 0);
+}
+function draw() {
+  gl.bindBuffer(gl.ARRAY_BUFFER, bendBuf);
+  gl.bufferSubData(gl.ARRAY_BUFFER, 0, bend);
+
+  gl.bindTexture(gl.TEXTURE_2D, null);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, shadowFb);
+  gl.viewport(0, 0, shadowSize, shadowSize);
+  gl.clear(gl.DEPTH_BUFFER_BIT);
+  drawSolids(prog.bristleCast, prog.ballCast, true);
+
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  gl.viewport(0, 0, canvas.width, canvas.height);
+  gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+  gl.bindTexture(gl.TEXTURE_2D, shadowTex);
+  drawSolids(prog.bristle, prog.ball, false);
+  use(prog.mat, false);
+  gl.bindVertexArray(matVao);
+  gl.drawElements(gl.TRIANGLES, matN, gl.UNSIGNED_SHORT, 0);
+}
+
+// ---------------------------------------------------------------- main loop
+let last = 0;
+
+// If the machine can't keep up, drop a quality level; once it has run smoothly for
+// a while, try the better one again, waiting longer each time that fails.
+const SLOW = 1 / 38, FAST = 1 / 50;      // seconds per frame
+let sum = 0, frames = 0, settle = 3, good = 0, wait = 10;
+let trial = 0;                           // frame time before trying a better level
+let probe = null, probed = false;        // checking whether the display itself is capped at 30 fps
+let capped = 0;                          // its frame time, if so
+function setLevel(n) {
+  level = n; sum = frames = 0; settle = 3;
+  sizeCanvas(); sizeShadow();
+}
+function tune(gap) {
+  if (settle > 0) { settle--; return; }  // ignore the hiccup of changing level
+  sum += Math.min(gap, 0.25); frames++;
+  if (sum < 0.6 || (frames < 12 && sum < 1.2)) return;
+  const span = sum, mean = sum / frames;
+  sum = frames = 0;
+  if (probe) {                           // no faster even at the worst level: it's the display, not us
+    const { from, was } = probe;
+    probe = null;
+    if (mean > was * 0.9) { capped = was; setLevel(from); } else setLevel(from + 1);
+    return;
+  }
+  if (mean < SLOW) capped = 0;
+  if (trial) {
+    const failed = mean > Math.max(trial * 1.15, 1 / 55);
+    trial = 0;
+    if (failed) { wait = Math.min(wait * 2, 300); good = 0; setLevel(level + 1); return; }
+  }
+  const near30 = mean > 0.031 && mean < 0.036;
+  if (mean > Math.max(SLOW, capped * 1.15)) {
+    good = 0;
+    if (level === WORST) { if (near30) capped = mean; }
+    else if (near30 && !probed) { probed = true; probe = { from: level, was: mean }; setLevel(WORST); }
+    else setLevel(Math.min(WORST, level + (mean > 0.05 ? 2 : 1)));
+  } else if (mean < FAST || capped) {
+    if (mean < FAST) probed = false;
+    good += span;
+    if (level > 0 && good >= wait) { good = 0; trial = mean; setLevel(level - 1); }
+  } else good = 0;
+}
+function frame(now) {
+  requestAnimationFrame(frame);
+  if (gl.isContextLost()) return;
+  const gap = (now - last) / 1000; last = now;
+  if (gap <= 0) return;
+  // rubber is stiff, so simulate in small steps, giving up after a long stall
+  const span = Math.min(gap, 0.06), n = Math.ceil(span * LEVELS[level].hz - 0.01);
+  for (let i = 0; i < n; i++) step(span / n);
+  tune(gap);            // before drawing, as resizing wipes the canvas
+  draw();
+}
+
+if (!gl) {
+  hint.textContent = 'This page needs WebGL 2, which this browser does not have switched on.';
+} else {
+  initGL();
+  layout();
+  if (!calm.matches) ring(-hx * 0.45, -hy * 0.2, 0.8);    // say hello
+  let timer;
+  addEventListener('resize', () => { clearTimeout(timer); timer = setTimeout(layout, 150); });
+  canvas.addEventListener('webglcontextlost', e => e.preventDefault());
+  canvas.addEventListener('webglcontextrestored', () => { initGL(); layout(); });
+  requestAnimationFrame(t => { last = t; requestAnimationFrame(frame); });
+}
+</script>
+</body>
+</html>
