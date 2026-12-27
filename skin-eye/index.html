@@ -39,7 +39,7 @@
 <button class="key" id="kEye" role="switch" aria-label="Eye: open" aria-checked="true"></button>
 <div id="skin"><button id="flip">Turn over</button><button id="smooth" aria-pressed="false">Smooth skin</button></div>
 <div id="zoom" role="group" aria-label="Zoom"><button id="out" aria-label="Zoom out" aria-disabled="true">−</button><button id="in" aria-label="Zoom in">+</button></div>
-<p id="hint">Move, and it watches. Press the eye to shut it. Drag to turn it over, pinch to zoom.</p>
+<p id="hint">Move, and it watches. Press the eye to shut it. Drag to turn it over and see its tattoos, pinch to zoom.</p>
 
 <script>
 'use strict';
@@ -63,6 +63,8 @@ const BOX     = 2.45;     // 2 is an egg; higher is squarer in the shoulder, lik
 const LEAN    = 0.90;     // how far it turns to face the pointer
 const GLOW    = 2.0;      // light coming through the flesh from the lamp behind
 const REFORM  = 3.4;      // seconds for the ink to let go, wander and settle into the other eye
+const WEAR    = 20;       // seconds it keeps one tattoo before growing the next
+const CLICKS  = 5;        // or this many clicks
 const GLANCE  = 5.5;      // the same for the iris alone, when it looks somewhere else
 const DRIFT   = 1.0;      // how far loose ink wanders
 const RIPPLE  = 3.90;     // strength of shock waves through the skin
@@ -697,9 +699,9 @@ function finish({ p, parts }) {
 }
 
 // ---------------------------------------------------------------- the drawing. y is down; the eye is about 1 across from its middle
-// it is on the back. The front has a real eye, and one of the two is always open
+// it is on the back. The front has a real eye. Each opens and shuts by itself
 const face = on => ({ on, gx: 0, gy: 0, stir: { x: 0, y: 0, r: 9, t: 9, len: 1, on: false, redraw: true, snap: true }, want: null, tanks: [], tank: 0, stained: 0 });
-const faces = [{ on: true }, face(false)], tattoo = faces[1], EYE = 0.60, EYE_Y = -0.01;
+const faces = [{ on: true }, face(true)], tattoo = faces[1], EYE = 0.60, EYE_Y = -0.01;
 const gaze = { x: 0, y: 0, tx: 0, ty: 0, idle: 9, still: 0, next: 5 };
 const INK = 512;
 const pen = document.createElement('canvas').getContext('2d', { willReadFrequently: false });
@@ -726,34 +728,183 @@ function blade(at, fat, belly = 0.4) {
 const curve = (x0, y0, x1, y1, x2, y2, x3, y3) => t => { const s = 1 - t, a = s * s * s, b = 3 * s * s * t, c = 3 * s * t * t, d = t * t * t; return [a * x0 + b * x1 + c * x2 + d * x3, a * y0 + b * y1 + c * y2 + d * y3]; };
 const poly = (...v) => { const p = new Path2D(); for (let i = 0; i < v.length; i += 2) p[i ? 'lineTo' : 'moveTo'](v[i], v[i + 1]); p.closePath(); return p; };
 
-// open: two scythes for lids, thorns for lashes
-const LASHES = [[-0.40, -0.36, -0.74, -0.96, 0.27], [0.02, -0.48, 0.02, -1.24, 0.30], [0.44, -0.36, 0.82, -0.94, 0.27]];
-function drawOpen(eye) {
-  put(eye.gx * 0.20, eye.gy * 0.07, 0, 0.92, 0.92, () => {
-    const ring = new Path2D(); ring.arc(0, 0, 0.37, 0, TAU); lay(ring, 0);
-    const hollow = new Path2D(); hollow.arc(0, 0, 0.225, 0, TAU); clear(hollow);
-    lay(poly(0, -0.23, 0.10, 0, 0, 0.23, -0.10, 0), 0);
-    for (let i = 0; i < 3; i++) put(0, 0, 0.35 + i * TAU / 3, 1, 1, () => clear(poly(0.18, -0.035, 0.40, -0.05, 0.40, 0.05, 0.18, 0.035)));
-  });
-  for (const [x0, y0, x1, y1, w] of LASHES) lay(blade(curve(x0, y0 - 0.14, x0, y0 - 0.28, x1 * 0.8, y1 + 0.08, x1, y1 - 0.12), w, 0.25), 0);
-  lay(blade(curve(-0.80, 0.26, -0.35, 0.68, 0.45, 0.70, 1.02, 0.12), 0.24, 0.52));
-  lay(blade(curve(-1.12, 0.32, -0.55, -0.75, 0.40, -0.93, 1.20, -0.24), 0.40, 0.46));
-  lay(blade(curve(0.10, 0.74, 0.40, 0.80, 0.72, 0.62, 0.86, 1.00), 0.22, 0.35), GAP * 0.8);
-  lay(blade(curve(-0.98, 0.42, -0.80, 0.54, -0.66, 0.74, -0.70, 1.06), 0.22, 0.35), GAP * 0.8);
-}
-// closed: one heavy lid sagging shut, its thorns hanging, and the fold above it
-const HANGING = [[-0.66, 0.30, -0.98, 0.78, 0.17], [-0.32, 0.46, -0.48, 1.04, 0.21], [0.06, 0.52, 0.08, 1.20, 0.24], [0.44, 0.45, 0.62, 1.02, 0.21], [0.78, 0.25, 1.08, 0.70, 0.17]];
-function drawClosed() {
-  for (const [x0, y0, x1, y1, w] of HANGING) lay(blade(curve(x0, y0, x0, y0 + 0.22, x1 * 0.94, y1 - 0.20, x1, y1), w, 0.28), 0);
-  lay(blade(curve(-1.18, -0.16, -0.62, 0.52, 0.52, 0.62, 1.22, -0.26), 0.38, 0.50));
-  lay(blade(curve(-0.92, -0.30, -0.42, -0.72, 0.42, -0.80, 0.98, -0.44), 0.20, 0.56));
-  lay(blade(curve(-0.46, -0.74, -0.10, -0.98, 0.32, -1.00, 0.66, -0.84), 0.11, 0.50), 0);
-}
+// ---- the tattoos, each drawn open and shut
+const TATTOOS = (() => {
+  // ---- helpers beyond the page's own: put lay clear blade curve poly
+  const mir = fn => { for (const s of [1, -1]) put(0, 0, 0, s, 1, fn); };
+  const thru = (...v) => { const P = []; for (let i = 0; i < v.length; i += 2) P.push([v[i], v[i + 1]]);
+    return t => { const n = P.length - 1, u = Math.min(t * n, n - 1e-6), i = Math.floor(u), f = u - i, g = k => P[Math.max(0, Math.min(n, k))], [a, b, c, d] = [g(i - 1), g(i), g(i + 1), g(i + 2)];
+      return [0, 1].map(k => 0.5 * (2 * b[k] + (c[k] - a[k]) * f + (2 * a[k] - 5 * b[k] + 4 * c[k] - d[k]) * f * f + (3 * b[k] - a[k] - 3 * c[k] + d[k]) * f * f * f)); }; };
+  function ribbon(at, wide) { const N = 80, p = new Path2D(), a = [], b = [];
+    for (let i = 0; i <= N; i++) { const t = i / N, [x, y] = at(t), [x0, y0] = at(Math.max(0, t - .008)), [x1, y1] = at(Math.min(1, t + .008)), l = Math.hypot(x1 - x0, y1 - y0) || 1, w = wide(t) / 2;
+      a.push([x + (y0 - y1) / l * w, y + (x1 - x0) / l * w]); b.unshift([x - (y0 - y1) / l * w, y - (x1 - x0) / l * w]); }
+    a.concat(b).forEach(([x, y], i) => p[i ? 'lineTo' : 'moveTo'](x, y)); p.closePath(); return p; }
+  const disc = (x, y, r) => { const p = new Path2D(); p.arc(x, y, r, 0, Math.PI * 2); return p; };
+  const dot = (x, y, r) => lay(disc(x, y, r), 0);
+  const S = d => new Path2D(d);
+  function cut(path, w) { pen.save(); pen.globalCompositeOperation = 'destination-out'; pen.lineWidth = w; pen.lineCap = 'round'; pen.lineJoin = 'round'; pen.stroke(path); pen.restore(); }
+  function line(path, w) { pen.save(); pen.globalCompositeOperation = 'source-over'; pen.lineWidth = w; pen.lineCap = 'round'; pen.lineJoin = 'round'; pen.stroke(path); pen.restore(); }
+  const almond = (x, y, w, h) => S(`M${x - w} ${y} C${x - w * .45} ${y - h * 1.33} ${x + w * .45} ${y - h * 1.33} ${x + w} ${y} C${x + w * .45} ${y + h * 1.2} ${x - w * .45} ${y + h * 1.2} ${x - w} ${y}Z`);
+  // an iris that can look about, held inside its lids
+  function iris(eye, x, y, w, h, r) {
+    const a = almond(x, y, w, h); clear(a); pen.save(); pen.clip(a);
+    put(x + eye.gx * w * .27, y + eye.gy * h * .16, 0, 1, 1, () => { lay(disc(0, 0, r), 0); clear(disc(0, 0, r * .60)); lay(disc(0, 0, r * .36), 0); });
+    pen.restore();
+  }
+  function lids(x, y, w, h, fat) {
+    lay(blade(curve(x - w * 1.1, y + h * .06, x - w * .45, y + h * 1.25, x + w * .45, y + h * 1.25, x + w * 1.1, y + h * .06), fat * .7, .5), 0);
+    lay(blade(curve(x - w * 1.18, y + h * .16, x - w * .5, y - h * 1.5, x + w * .5, y - h * 1.5, x + w * 1.18, y + h * .16), fat, .5), 0);
+  }
+  const awake = (eye, x, y, w, h, r, fat) => { iris(eye, x, y, w, h, r); lids(x, y, w, h, fat); };
+  function asleep(x, y, w, h, fat, n = 5, long = .3) {
+    for (let i = 0; i < n; i++) { const u = n > 1 ? (i / (n - 1) * 2 - 1) * .72 : 0, px = x + u * w, py = y + h * .72 * (1 - u * u);
+      lay(blade(curve(px, py, px + u * long * .3, py + long * .4, px + u * long * .6, py + long * .7, px + u * long * .8, py + long * (1.1 - .3 * u * u)), fat * .62, .25), 0); }
+    lay(blade(curve(x - w * 1.12, y - h * .15, x - w * .5, y + h * 1.05, x + w * .5, y + h * 1.05, x + w * 1.12, y - h * .15), fat, .5), 0);
+  }
+  const ray = (x, y, a, r0, r1, w) => put(x, y, a, 1, 1, () => lay(blade(t => [0, -r0 - (r1 - r0) * t], w, .28), 0));
+
+
+
+  function horus(e, on) {
+    const Y = -.28;
+    // brow
+    lay(ribbon(curve(-1.16, -.62, -.72, -1.22, .35, -1.30, 1.28, -.72), t => .06 + .20 * Math.sin(Math.PI * Math.min(1, t * .62 + .2))), 0);
+    // the falcon's cheek: the drop, and the long curl
+    lay(S('M-.42 .20 C-.30 .27 -.16 .29 -.02 .28 C-.06 .58 -.12 .82 -.30 1.16 C-.38 .84 -.44 .52 -.42 .20Z'), 0);
+    lay(ribbon(thru(.12, .25, .30, .56, .60, .82, .95, .90, 1.20, .72, 1.16, .46, .95, .38, .80, .52, .90, .65), t => .05 + .15 * (1 - t) ** .6), 0);
+    if (on) {
+      iris(e, 0, Y, .82, .40, .33);
+      lay(blade(curve(-1.0, Y + .06, -.42, Y + .56, .42, Y + .56, .98, Y + .04), .17, .5), 0);
+      lay(ribbon(thru(-1.14, Y + .12, -.72, Y - .28, 0, Y - .47, .66, Y - .22, 1.0, Y + .02, 1.38, Y + .10), t => .04 + .19 * Math.sin(Math.PI * Math.min(t * .9 + .06, 1))), 0);
+    } else {
+      lay(ribbon(thru(-1.14, Y - .10, -.66, Y + .20, 0, Y + .34, .62, Y + .20, .98, Y + .02, 1.38, Y + .02), t => .05 + .24 * Math.sin(Math.PI * Math.min(t * .92 + .04, 1))), 0);
+      lay(blade(curve(-.82, Y - .18, -.38, Y - .46, .38, Y - .46, .82, Y - .16), .11, .5), 0);
+    }
+  }
+  function prov(e, on) {
+    const T = k => S(`M0 ${.16 - 1.16 * k} L${1.04 * k} ${.16 + .62 * k} L${-1.04 * k} ${.16 + .62 * k}Z`);
+    // rays start clear of the triangle's sides
+    const n = 24, cx = 0, cy = .10;
+    for (let i = 0; i < n; i++) { const a = i / n * Math.PI * 2, dx = Math.sin(a), dy = -Math.cos(a);
+      let r = 9; for (const [nx, ny, d] of [[0, 1, .68], [.863, -.505, .56], [-.863, -.505, .56]]) { const k = dx * nx + dy * ny; if (k > .01) r = Math.min(r, d / k); }
+      const r0 = r + .12, far = i % 2 ? 1.18 : 1.42;
+      if (on) { if (far - r0 > .17) ray(cx, cy, a, r0, far, .14); } else if (i % 2 === 0 && r0 < 1.15) dot(cx + dx * (r0 + .08), cy + dy * (r0 + .08), .05); }
+    pen.lineJoin = 'miter';
+    lay(T(1), 0); clear(T(.77));
+    if (on) awake(e, 0, .30, .50, .29, .225, .13); else asleep(0, .14, .48, .28, .15, 3, .19);
+  }
+  function hamsa(e, on) {
+    const g = on ? .43 : .355, tilt = on ? .10 : 0;
+    // little finger and thumb alike, curling away
+    mir(() => lay(on ? ribbon(thru(.40, .62, .74, .34, .92, .02, 1.02, -.22, 1.24, -.34), t => .46 - .30 * t ** 1.6) : ribbon(thru(.38, .62, .66, .34, .76, .02, .80, -.22, .92, -.40), t => .42 - .24 * t ** 1.6), 0));
+    lay(S('M-.66 .10 C-.74 .60 -.52 1.02 0 1.24 C.52 1.02 .74 .60 .66 .10 Z'), 0);
+    const finger = (x, top, a) => put(x, .2, a, 1, 1, () => lay(S(`M-.165 .1 L-.165 ${top + .16} C-.165 ${top - .02} -.06 ${top - .06} 0 ${top - .12} C.06 ${top - .06} .165 ${top - .02} .165 ${top + .16} L.165 .1Z`), 0));
+    finger(-g, -1.16, -tilt); finger(g, -1.16, tilt); finger(0, -1.40, 0);
+    if (!on) mir(() => cut(S('M.178 -1.1 L.178 -.12'), .06));
+    // rings on the fingers
+    for (const [x, a] of [[-g, -tilt], [0, 0], [g, tilt]]) put(x, .2, a, 1, 1, () => { cut(S('M-.2 -.60 Q0 -.52 .2 -.60'), .065); clear(poly(0, -.98, .06, -.86, 0, -.74, -.06, -.86)); });
+    // the palm
+    clear(on ? almond(0, .38, .57, .37) : almond(0, .38, .57, .42));
+    if (on) awake(e, 0, .38, .44, .25, .20, .12); else asleep(0, .27, .42, .24, .13, 3, .20);
+    for (const [x, y] of [[-.22, .85], [0, .93], [.22, .85]]) clear(disc(x, y, .055));
+  }
+  function nazar(e, on) {
+    const dx = e.gx, dy = e.gy;
+    lay(disc(0, 0, 1.12), 0);
+    // glints on the glass
+    cut(S('M-.93 -.20 A.95 .95 0 0 1 -.50 -.81'), .085); clear(disc(-.33, -.89, .045));
+    cut(S('M.93 .20 A.95 .95 0 0 1 .62 .72'), .06);
+    if (on) {
+      clear(disc(dx * .06, dy * .05, .74));
+      lay(disc(dx * .13, dy * .10, .55), 0); clear(disc(dx * .15, dy * .115, .36)); lay(disc(dx * .19, dy * .14, .22), 0);
+      clear(disc(dx * .19 - .07, dy * .14 - .08, .05));
+    } else {
+      clear(disc(0, 0, .74)); pen.save(); pen.clip(disc(0, 0, .70));
+      lay(S('M-.9 -.9 L.9 -.9 L.9 -.12 C.45 .30 -.45 .30 -.9 -.12Z'), 0); cut(S('M-.56 -.30 C-.3 -.06 .3 -.06 .56 -.30'), .065); pen.restore();
+      for (const [x, y, u, l] of [[-.42, .20, -.16, .22], [-.15, .27, -.06, .27], [.15, .27, .06, .27], [.42, .20, .16, .22]]) lay(blade(curve(x, y - .06, x, y + .05, x + u * .7, y + l * .7, x + u, y + l), .11, .25), 0);
+    }
+  }
+  function sun(e) {
+    for (let i = 0; i < 16; i++) { const a = i / 16 * Math.PI * 2;
+      if (i % 2) ray(0, 0, a, .82, 1.16, .15);
+      else put(0, 0, a, 1, 1, () => lay(ribbon(curve(0, -.82, .16, -1.02, -.16, -1.18, .05, -1.44), t => .21 * (1 - t) ** .75 + .01), 0)); }
+    lay(disc(0, 0, .74), 0); clear(disc(0, 0, .60));
+    awake(e, 0, .02, .50, .30, .235, .135);
+    lay(blade(curve(-.26, -.40, -.12, -.50, .12, -.50, .26, -.40), .08, .5), 0); 
+    lay(blade(curve(-.22, .42, -.1, .50, .1, .50, .22, .42), .07, .5), 0);
+  }
+  const star = (x, y, r) => lay(S(`M${x} ${y - r} Q${x + r * .13} ${y - r * .13} ${x + r} ${y} Q${x + r * .13} ${y + r * .13} ${x} ${y + r} Q${x - r * .13} ${y + r * .13} ${x - r} ${y} Q${x - r * .13} ${y - r * .13} ${x} ${y - r}Z`), 0);
+  function moon() {
+    lay(S('M.52 -1.08 A1.18 1.18 0 1 0 .52 1.08 A.90 .90 0 1 1 .52 -1.08Z'), 0);
+    cut(S('M-.60 -.78 A1.0 1.0 0 0 0 -.60 .78'), .06);
+    asleep(.30, -.06, .56, .36, .17, 5, .30);
+    star(1.06, -.66, .27); star(.52, -.62, .15); star(1.08, .62, .17);
+  }
+  const petal = (x, y, a, l, w, fill) => put(x, y, a, 1, 1, () => { const p = S(`M0 0 C${w} ${-l * .28} ${w * .85} ${-l * .68} 0 ${-l} C${-w * .85} ${-l * .68} ${-w} ${-l * .28} 0 0Z`); lay(p, .06);
+    if (!fill) put(0, -l * .13, 0, .60, .66, () => clear(p)); });
+  function lotus(e, on) {
+    const y = 1.0;
+    if (on) {
+      mir(() => { petal(.10, y, 1.30, 1.18, .30, true); petal(.07, y, .92, 1.12, .32, false); petal(.03, y, .50, 1.0, .34, true); });
+      petal(0, y, 0, .92, .36, false);
+      clear(almond(0, -.32, .98, .56)); awake(e, 0, -.32, .78, .42, .31, .17);
+      for (const [a, r] of [[0, .17], [-.42, .12], [.42, .12]]) ray(0, .1, a, .99, .99 + r * 2, r);
+    } else {
+      mir(() => { petal(.05, y, .86, 1.10, .28, true); petal(.03, y, .50, 1.36, .36, false); });
+      petal(0, y, 0, 1.78, .70, true); clear(almond(0, .10, .40, .36));
+      asleep(0, .0, .29, .22, .13, 3, .19);
+      dot(0, -1.0, .07); dot(0, -1.2, .045);
+    }
+    lay(blade(curve(-.62, 1.16, -.25, 1.26, .25, 1.26, .62, 1.16), .09, .5), 0);
+  }
+  function moth(e, on) {
+    mir(() => {
+      if (on) {
+        lay(S('M.10 -.30 C.42 -.86 .92 -1.06 1.40 -.92 C1.36 -.52 1.20 -.10 .86 .10 C.56 .20 .28 .12 .10 .02Z'), 0);
+        lay(S('M.10 .10 C.36 .24 .66 .28 .92 .20 C1.02 .50 .92 .82 .66 1.12 C.58 .92 .50 .86 .40 .82 C.24 .62 .12 .40 .10 .10Z'), 0);
+        cut(S('M.32 .38 C.50 .50 .66 .52 .80 .44'), .06);
+      } else {
+        lay(S('M.07 -.52 C.56 -.42 1.02 .24 1.18 1.02 C.80 1.18 .38 1.12 .07 .92Z'), 0);
+        cut(S('M.20 .86 C.46 .97 .76 .97 1.00 .88'), .06);
+      }
+      lay(blade(on ? curve(.05, -.52, .10, -.86, .22, -1.06, .52, -1.22) : curve(.05, -.68, .10, -.90, .30, -1.06, .56, -1.04), .12, .55), 0);
+    });
+    for (const s of [-1, 1]) if (on) { clear(almond(s * .72, -.42, .47, .34)); awake(e, s * .72, -.42, .37, .245, .195, .095); }
+      else { clear(almond(s * .50, .40, .33, .30)); asleep(s * .50, .33, .24, .18, .11, 3, .15); }
+    lay(S('M0 -.62 C.15 -.60 .15 -.30 .11 -.12 C.14 .22 .10 .62 0 .90 C-.10 .62 -.14 .22 -.11 -.12 C-.15 -.30 -.15 -.60 0 -.62Z'), .06);
+  }
+  function heart(e, on) {
+    const H = S('M0 1.26 C-.30 .92 -1.02 .56 -1.02 -.06 C-1.02 -.44 -.76 -.62 -.52 -.62 C-.26 -.62 -.08 -.48 0 -.30 C.08 -.48 .26 -.62 .52 -.62 C.76 -.62 1.02 -.44 1.02 -.06 C1.02 .56 .30 .92 0 1.26Z');
+    if (on) {
+      lay(S('M0 -.40 C-.34 -.62 -.30 -.92 -.14 -1.10 C-.13 -.98 -.08 -.94 -.04 -.94 C-.10 -1.16 .02 -1.34 .14 -1.44 C.12 -1.22 .36 -1.08 .30 -.78 C.27 -.60 .14 -.48 0 -.40Z'), 0);
+      clear(S('M0 -.56 C-.13 -.70 -.07 -.82 .03 -.92 C.05 -.80 .16 -.74 .11 -.64 C.08 -.60 .04 -.57 0 -.56Z'));
+      mir(() => { lay(blade(curve(.34, -.70, .30, -.86, .46, -.98, .44, -1.18), .15, .35), 0); lay(blade(curve(1.08, -.42, 1.20, -.56, 1.18, -.70, 1.30, -.86), .13, .35), 0); lay(blade(curve(.72, -.74, .74, -.88, .88, -.96, .90, -1.12), .14, .35), 0); });
+    } else lay(ribbon(curve(0, -.46, -.62, -.82, .62, -.98, .02, -1.40), t => .02 + .13 * Math.sin(Math.PI * t)), 0);
+    lay(H, .07);
+    cut(S('M-.86 -.10 C-.84 -.30 -.72 -.44 -.54 -.46'), .07);
+    clear(almond(0, .12, .74, .46));
+    if (on) awake(e, 0, .12, .58, .33, .25, .14);
+    else { asleep(0, .0, .55, .32, .16, 5, .20); }
+    if (!on) { const t = (x, y, s) => put(x, y, 0, s, s, () => lay(S('M0 -1 C.2 -.5 .6 -.1 .6 .3 A.6 .6 0 0 1 -.6 .3 C-.6 -.1 -.2 -.5 0 -1Z'), 0)); t(.72, .98, .16); t(.98, .68, .10); t(-.72, .98, .13); }
+  }
+  // look: where the iris is, and how wide a patch of ink lets go when it glances aside
+  return [
+    { name: 'eye of Providence', look: [0, 0.30, 0.55], open: e => prov(e, true), shut: e => prov(e, false) },
+    { name: 'eye of Horus', look: [0, -0.28, 0.80], open: e => horus(e, true), shut: e => horus(e, false) },
+    { name: 'hamsa', look: [0, 0.38, 0.50], open: e => hamsa(e, true), shut: e => hamsa(e, false) },
+    { name: 'nazar', look: [0, 0, 1.25], open: e => nazar(e, true), shut: e => nazar(e, false) },
+    { name: 'sun and moon', look: [0, 0.02, 0.60], open: sun, shut: moon },
+    { name: 'third eye lotus', look: [0, -0.32, 0.76], open: e => lotus(e, true), shut: e => lotus(e, false) },
+    { name: 'eyespot moth', look: [0, -0.42, 1.60], open: e => moth(e, true), shut: e => moth(e, false) },
+    { name: 'sacred heart', look: [0, 0.12, 0.66], open: e => heart(e, true), shut: e => heart(e, false) },
+  ];
+})();
+let worn = 0;                              // which of them it has on
 function drawArt(eye) {
   pen.setTransform(1, 0, 0, 1, 0, 0); pen.globalCompositeOperation = 'source-over'; pen.clearRect(0, 0, INK, INK);
   pen.fillStyle = pen.strokeStyle = '#fff'; pen.lineJoin = 'miter';
   const s = INK / 2 / SPAN; pen.setTransform(s, 0, 0, s, INK / 2, INK / 2);
-  if (eye.on) drawOpen(eye); else drawClosed();
+  TATTOOS[worn][eye.on ? 'open' : 'shut'](eye);
 }
 
 // ---------------------------------------------------------------- the skin
@@ -906,7 +1057,7 @@ function approach(e, hit) {
   lastMove = { x: e.clientX, y: e.clientY, t: now, d };
 }
 function turnOver(way = 1) { peb.turns += way; peb.vyaw += way * 1.5; tellFace(); }
-function tellFace() { const n = showing(); $('kEye').setAttribute('aria-checked', faces[n].on); $('kEye').setAttribute('aria-label', n ? 'Tattooed eye on the back: open' : 'Eye on the front: open'); }
+function tellFace() { const n = showing(); $('kEye').setAttribute('aria-checked', faces[n].on); $('kEye').setAttribute('aria-label', n ? `Tattoo on the back, ${TATTOOS[worn].name}: open` : 'Eye on the front: open'); }
 function useSheet(side) { if (side === peb.sheet) return; peb.sheet = side; for (const a of [ux, uy, uz, vx, vy, vz]) a.fill(0); rings = []; }
 function movePebble(dt) {
   const still = calm.matches, held = drag.id !== null;
@@ -984,7 +1135,7 @@ function release(e, cancelled) {
   }
   if (f.down) {
     f.down = false;
-    if (!cancelled && f.on) { if (f.eye && f.far < 12) toggle(f.tx, f.ty); else ring(f.tx, f.ty, 0.35); }
+    if (!cancelled && f.on) { if (f.eye && f.far < 12) toggle(f.tx, f.ty, peb.sheet); else ring(f.tx, f.ty, 0.35); if (f.far < 12) countClick(); }
   }
   if (e.pointerType !== 'mouse' || cancelled) f.gone = true;
 }
@@ -1022,17 +1173,40 @@ function moveFingers(dt) {
 // ---------------------------------------------------------------- the tattoo. Nothing in it moves: the ink is let go, and sets somewhere else
 let flush = 0;
 function loosen(eye, x, y, r, len) { Object.assign(eye.stir, { x, y, r, len, t: 0, on: true, redraw: true }); }
-function toggle(x = 0, y = -EYE_Y) {       // as one closes, the other opens
-  for (const eye of faces) eye.on = !eye.on;
-  loosen(tattoo, 0, 0, 9, REFORM); tellFace();
-  if (faces[0].on) { orb.wake = 1.1; orb.shutFor = 0; orb.blink = 1.5; orb.wary = 0; } else orb.cosy = 0;
+function toggle(x = 0, y = -EYE_Y, side = showing()) {
+  faces[side].on = !faces[side].on;
+  tellFace();
+  if (side) loosen(tattoo, 0, 0, 9, REFORM);
+  else if (faces[0].on) { orb.wake = 1.1; orb.shutFor = 0; orb.blink = 1.5; orb.wary = 0; } else orb.cosy = 0;
   ring(x, y, 0.5); thump(x, y, 0.2, 0.4); peb.vs += 0.5;
 }
 function glance(eye) {                    // look towards the pointer, once it has stopped somewhere new
   const x = clamp((gaze.tx * hx + view.x) / 0.9, -1, 1), y = clamp(-(gaze.ty * hy + view.y) / 0.7, -1, 1);
   if (Math.hypot(x - eye.gx, y - eye.gy) < 0.45) return;
-  loosen(eye, (eye.gx + x) * 0.10, -(eye.gy + y) * 0.035, 0.74, GLANCE);
+  const [lx, ly, wide] = TATTOOS[worn].look;
+  loosen(eye, lx + (eye.gx + x) * 0.10, -ly - (eye.gy + y) * 0.035, wide, GLANCE);
   eye.gx = x; eye.gy = y;
+}
+// the next tattoo comes after a while, after a few clicks, or each time the pebble is turned over. In sight, the ink
+// flows into it. A turn changes it once the back has gone from view, so a new one is there next time
+const wear = { t: 0, clicks: 0, turns: 0, due: false };
+function nextTattoo() {
+  worn = (worn + 1) % TATTOOS.length; tattoo.on = true;                  // each starts with its eye open
+  Object.assign(wear, { t: 0, clicks: 0, due: false });
+  if (peb.m[8] > 0.4) { Object.assign(tattoo.stir, { on: false, redraw: true, snap: true }); tattoo.stained = 14; }
+  else loosen(tattoo, 0, 0, 9, REFORM);
+  tellFace();
+}
+function countClick() {
+  if (!showing()) return;
+  wear.t = Math.min(wear.t, WEAR - REFORM - 2);                         // time to see what the click did
+  if (++wear.clicks >= CLICKS) nextTattoo();
+}
+function moveWear(dt) {
+  if (peb.turns !== wear.turns) { if (wear.turns & 1) wear.due = true; wear.turns = peb.turns; wear.t = wear.clicks = 0; }
+  if (wear.due && (peb.m[8] > 0.4 || showing())) nextTattoo();
+  if (!showing() || drag.id !== null || pinch) return;
+  wear.t += dt; if (wear.t >= WEAR && !tattoo.stir.on) nextTattoo();
 }
 function moveEye(dt) {
   const calmly = calm.matches, eye = tattoo, stir = eye.stir;
@@ -1072,7 +1246,7 @@ function step(dt) {
   for (let k = 0; k < GW * GH; k++) {
     ux[k] = clamp(ux[k] + vx[k] * dt, -0.12, 0.12); uy[k] = clamp(uy[k] + vy[k] * dt, -0.12, 0.12); uz[k] = clamp(uz[k] + vz[k] * dt, -0.13, 0.10);
   }
-  moveEye(dt); moveOrb(dt);
+  moveWear(dt); moveEye(dt); moveOrb(dt);
 }
 
 // ---------------------------------------------------------------- drawing
@@ -1285,7 +1459,7 @@ function draw() {
 }
 
 // ---------------------------------------------------------------- keyboard and buttons
-$('kEye').onclick = () => { toggle(); };
+$('kEye').onclick = () => { toggle(); countClick(); };
 $('smooth').setAttribute('aria-pressed', smoothSkin);
 $('smooth').onclick = () => pickSkin(!smoothSkin);
 $('in').onclick = () => zoomBy(1.6);
