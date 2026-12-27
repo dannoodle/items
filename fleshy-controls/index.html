@@ -1,0 +1,1390 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Fleshy controls, budding</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #173c3b; }
+  canvas {
+    position: fixed; inset: 0; width: 100%; height: 100%; display: block;
+    touch-action: none; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none;
+  }
+  #hint, #mute {
+    font: 15px/1.5 ui-rounded, "Avenir Next", system-ui, sans-serif; color: #fff1e4; background: #1d1626;
+  }
+  #hint {
+    position: fixed; left: 50%; bottom: max(20px, env(safe-area-inset-bottom)); transform: translateX(-50%);
+    box-sizing: border-box; width: max-content; max-width: calc(100% - 32px);
+    margin: 0; padding: 8px 18px; border-radius: 22px; text-align: center; pointer-events: none; transition: opacity 1.2s;
+  }
+  #hint.gone { opacity: 0; }
+  #mute {
+    position: fixed; right: 16px; top: max(16px, env(safe-area-inset-top)); min-height: 44px;
+    border: 0; border-radius: 22px; padding: 0 16px; cursor: pointer; opacity: 0.75;
+  }
+  #mute:hover, #mute:focus-visible { opacity: 1; }
+  /* real controls for keyboards and screen readers, laid over the fleshy ones */
+  .key { position: fixed; margin: 0; padding: 0; border: 0; background: none; appearance: none; -webkit-appearance: none;
+         pointer-events: none; color: transparent; border-radius: 40px; }
+  .key::-webkit-slider-thumb { opacity: 0; }
+  .key::-moz-range-thumb { opacity: 0; }
+  .key:focus { outline: none; }
+  .key:focus-visible, #mute:focus-visible { outline: 3px solid #fff1e4; outline-offset: 2px; }
+</style>
+</head>
+<body>
+<canvas id="c" aria-hidden="true"></canvas>
+<button class="key" id="kBlister" aria-label="Blister: wakes the creature" aria-pressed="false"></button>
+<button class="key" id="kArms" role="switch" aria-label="Tentacles: grown from buds, agitated mood" aria-checked="false"></button>
+<button class="key" id="kHole" role="switch" aria-label="Sphincter: open" aria-checked="false"></button>
+<button class="key" id="kPore" aria-label="Pore: puts out a ball, or calls them back when all are out"></button>
+<input class="key" id="kLump" type="range" min="0" max="100" value="25" aria-label="Swallowed lump: breathing and wobbliness">
+<button id="mute">Mute</button>
+<p id="hint">Pop the blister. Grow the buds. Open the pucker. Drag the lump. Press the pore for a ball.</p>
+
+<script>
+'use strict';
+// ---------------------------------------------------------------- tunables
+const TILT     = 0.50;    // how far the camera leans back, radians
+const PERSP    = 0.25;
+const DOME_R   = 0.235, DOME_H = 0.165;          // the blister
+const DOME_JIG = 0.15;    // its wobble: 0 = for ever, 1 = none
+const ARMS     = 8;       // tentacles
+const ARM_LEN  = [0.46, 0.60];                   // shortest and longest
+const ARM_R    = 0.046;   // thickness at the root, full grown
+const BUD      = 0.30;    // length of a bud, as a share of the grown arm
+const GROW     = 2.6, SHRINK = 1.3;              // seconds to grow, and to draw back in
+const HEAVY    = 12;      // how hard limp ones fall
+const FLOPPY   = 0.07;    // stiffness when limp: 0 = wet rag, 0.5 = rubber
+const RIGID    = 1500;    // springiness when standing
+const RIPPLE   = 0.35;    // strength of the shock wave through the skin when something is set off: 0 = none, 1 = violent
+const HOME     = [9, 16]; // seconds a ball stays out before it is drawn back
+const EGGS     = 5, EGG_R = 0.052;
+const DEEP     = 0.30;    // depth of the holes
+
+const $ = id => document.getElementById(id);
+const canvas = $('c'), hint = $('hint');
+const gl = canvas.getContext('webgl2', { alpha: true, antialias: false, powerPreference: 'high-performance' });
+const calm = matchMedia('(prefers-reduced-motion: reduce)');
+const clamp = (x, a, b) => x < a ? a : x > b ? b : x;
+const smooth = (a, b, x) => { x = clamp((x - a) / (b - a), 0, 1); return x * x * (3 - 2 * x); };
+const hyp = (x, y, z = 0) => Math.sqrt(x * x + y * y + z * z);     // Math.hypot is far slower
+const mix = (a, b, t) => a + (b - a) * t;
+const between = (a, b) => a + Math.random() * (b - a);
+const CT = Math.cos(TILT), ST = Math.sin(TILT);
+const f4 = x => x.toFixed(4);
+
+// ---------------------------------------------------------------- shaders
+const NODES = 13, WAVES = 3;
+const HEAD = `#version 300 es
+precision highp float;
+precision highp int;
+precision highp sampler2DShadow;
+const vec3 L = vec3(-0.500, 0.480, 0.721);   // towards the light
+const float ZMIN = -0.40, ZMAX = 0.75, CT = ${f4(CT)}, ST = ${f4(ST)}, PERSP = ${f4(PERSP)};
+uniform vec2 uHalf, uShadowHalf;
+uniform bool uShadowPass;
+vec4 project(vec3 p) {
+  if (uShadowPass) return vec4((p.xy - L.xy / L.z * p.z) / uShadowHalf, 1.0 - 2.0 * (p.z - ZMIN) / (ZMAX - ZMIN), 1);
+  float d = p.z * CT - p.y * ST, w = 1.0 - d * PERSP;
+  return vec4(p.x / uHalf.x, (p.y * CT + p.z * ST) / uHalf.y, -d * 0.4 * w, w);
+}
+`;
+
+// The whole creature's skin as one function: a spot at rest -> where that spot is now
+const BODY = `
+uniform sampler2D uSheet, uMind;
+uniform vec3 uGrid;                       // half extents, cell size
+uniform vec4 uDome, uDomeLean;            // x, y, how popped in, swelling; tilt of the dent, lean
+uniform vec4 uTube, uTubeV;               // ends, y, lump; lump speed, squash, plumpness
+uniform vec2 uWave[${WAVES}];             // gulps running along the tube
+uniform vec4 uHole, uPore;                // x, y, radius, twist
+uniform vec4 uRoot;                       // where the tentacles grow
+const float RO = 0.29, R0 = 0.10;         // the sphincter: outer edge, and where the throat starts
+const float PO = 0.20, P0 = 0.065;        // the same for the pore
+vec3 sheet(vec2 p) {
+  vec2 size = vec2(textureSize(uSheet, 0));
+  vec2 g = (p + uGrid.xy) / uGrid.z, i = floor(g), f = g - i, e = 1.0 - f;
+  vec2 w0 = e * e * e / 6.0, w1 = 2.0 / 3.0 - 0.5 * f * f * (2.0 - f);
+  vec2 w3 = f * f * f / 6.0, w2 = 1.0 - w0 - w1 - w3;
+  vec2 a = w0 + w1, b = w2 + w3;
+  vec2 u = (i - 0.5 + w1 / a) / size, v = (i + 1.5 + w3 / b) / size;
+  return a.y * (a.x * textureLod(uSheet, u, 0.0).xyz + b.x * textureLod(uSheet, vec2(v.x, u.y), 0.0).xyz)
+       + b.y * (a.x * textureLod(uSheet, vec2(u.x, v.y), 0.0).xyz + b.x * textureLod(uSheet, v, 0.0).xyz);
+}
+float tubeY(float x) { return uTube.z + 0.035 * sin((x - uTube.x) * 4.2); }
+float ends(float x) { return smoothstep(-0.09, 0.09, x - uTube.x) * smoothstep(-0.09, 0.09, uTube.y - x); }
+float ball(vec2 p) {                      // 1 - (distance / radius) squared
+  vec2 d = p - vec2(uTube.w, tubeY(uTube.w));
+  d.x *= 1.0 - clamp(uTubeV.x * sign(d.x) * 0.10, -0.3, 0.3);
+  d /= vec2(0.150, 0.128) * (1.0 + 0.08 * uTubeV.y);
+  return 1.0 - dot(d, d);
+}
+float lump(float x) {
+  float d = x - uTube.w, w = 0.095 * (1.0 - clamp(uTubeV.x * sign(d) * 0.22, -0.55, 0.45));   // drags a tail
+  return exp(-d * d / (w * w));
+}
+float tubeR(float x) {
+  float r = mix(0.050, 0.072, smoothstep(0.05, -0.05, x - uTube.w)) * uTubeV.z;       // full behind the lump, empty ahead
+  float l = lump(x), crease = 0.5 + 0.5 * cos(x * 88.0 + sin(x * 17.0) * 1.6);
+  r -= 0.0045 * crease * crease * (1.0 - l);
+  r += 0.024 * l;
+  for (int i = 0; i < ${WAVES}; i++) { float d = (x - uWave[i].x) / 0.055; r += uWave[i].y * exp(-d * d); }
+  return r;
+}
+// everything that stands up from the sheet except the holes: sideways lean, height
+vec3 rise(vec2 p) {
+  vec3 o = vec3(0);
+  vec2 d = p - uDome.xy;
+  float r = length(d);
+  if (r < ${f4(DOME_R * 1.6)}) {
+    float x = 1.0 - r * r / ${f4(DOME_R * DOME_R)}, edge = smoothstep(${f4(DOME_R * 1.6)}, ${f4(DOME_R * 1.05)}, r);
+    float H = ${f4(DOME_H)} * uDome.w, h = H * 0.5 * (x + sqrt(x * x + 0.012));
+    // popping in: the top of the dome is mirrored through a plane that sinks
+    float m = h - (${f4(DOME_H)} * (1.22 - 1.12 * uDome.z) - dot(uDomeLean.xy, d));
+    h -= m + sqrt(m * m + 0.0005);
+    float moat = (r - ${f4(DOME_R * 1.13)}) / 0.030;
+    h = h * edge - 0.014 * exp(-moat * moat);
+    o += vec3(uDomeLean.zw * h, h);
+  }
+  if (p.x > uTube.x - 0.1 && p.x < uTube.y + 0.1 && abs(p.y - uTube.z) < 0.46) {
+    float en = ends(p.x), R = tubeR(p.x) * mix(0.45, 1.0, en), q = abs(p.y - tubeY(p.x)) / R;
+    if (q < 5.0) {
+      float g = q - 1.75, b = ball(p), h = R * en * (1.35 * exp(-0.75 * q * q * q) - 0.12 * exp(-g * g * 6.0));
+      float B = 0.076 * (1.0 - 0.14 * uTubeV.y) * (b + sqrt(b * b + 0.03)), on = smoothstep(-1.6, -0.3, b);
+      B *= on;
+      o.z += 0.5 * (h + B + sqrt((h - B) * (h - B) + 0.0007 * on));
+    }
+  }
+  // the tentacles grow out of a mound with a moat round it
+  d = p - uRoot.xy;
+  float m2 = dot(d, d), ringed = (sqrt(m2) - 0.235) / 0.055;
+  if (m2 < 0.19) o.z += 0.060 * exp(-m2 * m2 / 0.00070) - 0.016 * exp(-ringed * ringed);
+  return o;
+}
+// pleats drawn in by a purse string: plump ridges with narrow creases between, 1 = bottom of a crease
+float pleats(float a) {
+  float s = sin(a * 8.0 + 0.9 * sin(a * 2.0 + 1.0) + 0.5 * sin(a * 3.0));
+  return pow(1.0 - sqrt(s * s + 0.006) * 0.997, 1.4);
+}
+float shutness() { return 1.0 - smoothstep(0.012, 0.080, uHole.z); }
+float pout(float rad) { float q = (rad - 0.098) / 0.062; return 0.088 * exp(-q * q); }     // the ring of muscle, bunched up
+vec3 local(vec2 p) {                      // everything but the sheet's own movement
+  vec3 o = rise(p);
+  vec2 d = p - uHole.xy;
+  float a = length(d);
+  if (a < RO) {
+    a = max(a, 1e-4);
+    float r = uHole.z, shut = shutness(), t = (a - R0) / (RO - R0), z, rad;
+    vec2 e = d / a;
+    float ang = atan(e.y, e.x), f = pleats(ang), reach = 0.092 * (1.0 + 0.22 * sin(ang * 5.0 + 0.6));
+    r *= 1.0 - (0.06 + 0.44 * shut) * f;
+    if (t > 0.0) {
+      rad = mix(r, RO, t * t * (2.0 - t));
+      z = mix(0.075 * (1.0 - smoothstep(0.0, 1.0, t) - 0.55 * exp(-t * 9.0)), pout(rad), shut);
+    } else {
+      float s = 1.0 - a / R0;
+      rad = r * (1.0 + 0.35 * sin(s * 3.0)) * smoothstep(1.0, 0.86, s);
+      z = mix(0.03375, pout(r), shut) - ${f4(DEEP)} * s;
+    }
+    float q = max(rad - r, 0.0) / reach;
+    z -= f * (0.007 + 0.031 * shut) * exp(-q * q) * smoothstep(0.0, 0.05, a);
+    float w = uHole.w * exp(-a * a / 0.030) * (1.0 - smoothstep(0.6, 1.0, a / RO)), c = cos(w), s = sin(w);
+    e = vec2(c * e.x - s * e.y, s * e.x + c * e.y);
+    o += vec3(uHole.xy + e * rad - p, z);
+  }
+  d = p - uPore.xy; a = length(d);
+  if (a < PO) {                           // the pore: a smooth little crater
+    a = max(a, 1e-4);
+    float r = uPore.z, t = (a - P0) / (PO - P0), z, rad;
+    if (t > 0.0) {
+      rad = mix(r, PO, t * t * (2.0 - t));
+      z = 0.066 * (1.0 - smoothstep(0.0, 1.0, t) - 0.45 * exp(-t * 9.0));
+    } else {
+      float s = 1.0 - a / P0;
+      rad = r * (1.0 + 0.35 * sin(s * 3.0)) * smoothstep(1.0, 0.86, s);
+      z = 0.0363 - ${f4(DEEP)} * s;
+    }
+    o += vec3(uPore.xy + d / a * rad - p, z);
+  }
+  return o;
+}
+vec2 mind(vec2 p) { return textureLod(uMind, ((p + uGrid.xy) / uGrid.z + 0.5) / vec2(textureSize(uMind, 0)), 0.0).xy; }
+`;
+
+const SKIN_VS = HEAD + BODY + `
+layout(location=0) in vec2 aAt;
+uniform vec3 uPatch;                      // centre and size of a finer patch, if any
+out vec2 vAt;
+out vec3 vP, vUx, vUy;
+out float vCave;
+void main() {
+  vAt = uPatch.z > 0.0 ? uPatch.xy + aAt * uPatch.z : aAt * uGrid.xy * 0.97;
+  vec3 u = sheet(vAt);
+  if (!uShadowPass) { vUx = (sheet(vAt + vec2(0.01, 0)) - u) / 0.01; vUy = (sheet(vAt + vec2(0, 0.01)) - u) / 0.01; }
+  vP = vec3(vAt, 0) + u + local(vAt);
+  if (!uShadowPass) {
+    const float W = 0.045;
+    vCave = (rise(vAt + vec2(W, 0)).z + rise(vAt - vec2(W, 0)).z + rise(vAt + vec2(0, W)).z + rise(vAt - vec2(0, W)).z) * 0.25 - rise(vAt).z;
+  }
+  gl_Position = project(vP);
+}`;
+
+const SHADE = `
+uniform sampler2DShadow uShadow;
+uniform sampler2D uPelt;                  // creases, as a slope and a height; distance to the nearest ink sac
+uniform vec4 uEgg[${EGGS}];
+uniform float uTime, uLit;
+out vec4 o;
+vec3 toEye(vec3 p) { return normalize(vec3(0, -ST, CT) / PERSP - p); }
+float shadow(vec3 p) {
+  vec2 uv = (p.xy - L.xy / L.z * p.z) / uShadowHalf * 0.5 + 0.5;
+  float ref = 1.0 - (p.z - ZMIN) / (ZMAX - ZMIN) - 0.012, sum = 0.0;
+  vec2 e = 0.008 / uShadowHalf;
+  for (int i = 0; i < 9; i++)
+    sum += texture(uShadow, vec3(uv + e * vec2(float(i % 3) - 1.0, float(i / 3) - 1.0), ref));
+  return sum / 9.0;
+}
+float hash(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
+vec3 pigment(vec2 p, float mood) {
+  float m = smoothstep(-1.1, 1.1, p.x * 0.6 + p.y * 0.8 + 0.4 * sin(p.x * 2.1 - p.y * 1.6));
+  vec3 cool = mix(vec3(0.10, 0.40, 0.37), vec3(0.34, 0.27, 0.46), m);
+  vec3 hot = mix(vec3(0.80, 0.21, 0.13), vec3(0.78, 0.30, 0.27), m);
+  return mix(cool, hot, mood);
+}
+// little sacs of ink, like an octopus's: they swell when it is upset
+float sacs(vec2 p, float mood) {
+  float d = texture(uPelt, p * 0.43).a, big = mix(0.27, 0.52, mood) * (1.0 + 0.14 * sin(uTime * 1.7 + p.x * 23.0 + p.y * 31.0));
+  return smoothstep(big, big * 0.6, d);
+}
+// a big soft window, mirrored in anything wet
+float window_(vec3 r) {
+  vec3 X = normalize(cross(vec3(0, 1, 0), L)), Y = cross(L, X);
+  float f = dot(r, L);
+  vec2 b = abs(vec2(dot(r, X), dot(r, Y)) / max(f, 0.01)), k = smoothstep(vec2(0.42, 0.34), vec2(0.20, 0.14), b);
+  return k.x * k.y * step(0.0, f);
+}
+vec3 flesh(vec3 base, vec3 n, vec3 eye, float sh, float wet, float awake) {
+  vec3 h = normalize(L + eye), soak = mix(vec3(0.30), base / max(base.r, max(base.g, base.b)), 0.4) * vec3(0.95, 0.55, 0.55);
+  vec3 c = base * max((dot(n, L) + soak) / (1.0 + soak), 0.0) * mix(vec3(0.34, 0.24, 0.28), vec3(1.12, 1.06, 1.0), sh) * 1.12;
+  c += base * mix(vec3(0.30, 0.22, 0.32), vec3(0.42, 0.44, 0.50), 0.5 + 0.5 * n.z) * 0.85;
+  c *= mix(0.60, 1.0, awake);
+  float nh = max(dot(n, h), 0.0), nv = clamp(dot(n, eye), 0.0, 1.0);
+  c += (pow(nh, 14.0) * 0.07 + pow(nh, 90.0) * 0.22 * wet) * mix(0.15, 1.0, sh);
+  c += vec3(1.0, 0.95, 0.90) * window_(reflect(-eye, n)) * wet * 0.36 * mix(0.15, 1.0, sh);
+  return c + pow(1.0 - nv, 4.0) * mix(vec3(0.20, 0.17, 0.20), base, 0.4) * 0.55;
+}
+const vec3 AMBER = vec3(1.0, 0.42, 0.10);
+vec3 finish(vec3 c) {
+  vec2 q = gl_FragCoord.xy / uScreen * 2.0 - 1.0;
+  c *= 1.05 - 0.20 * dot(q, q);
+  c = c * (1.0 + c * 0.12) / (1.0 + c * 0.55);
+  c = pow(max(c, 0.0), vec3(1.0 / 2.2));
+  return c + (hash(gl_FragCoord.xy) - 0.5) / 255.0;
+}
+`.replace('out vec4 o;', 'uniform vec2 uScreen;\nout vec4 o;');
+
+const SKIN_FS = HEAD + BODY + `
+in vec2 vAt;
+in vec3 vP, vUx, vUy;
+in float vCave;
+uniform vec3 uPatch;
+uniform bool uCut;
+` + SHADE + `
+void main() {
+  float a = distance(vAt, uHole.xy), b = distance(vAt, uPore.xy);
+  if (uCut && (a < RO - 0.03 || b < PO - 0.03)) discard;       // the finer patches cover this
+  const float E = 0.0025;
+  vec3 dx = (vec3(1, 0, 0) + vUx) * 2.0 * E, dy = (vec3(0, 1, 0) + vUy) * 2.0 * E;
+  dx += local(vAt + vec2(E, 0)) - local(vAt - vec2(E, 0)); dy += local(vAt + vec2(0, E)) - local(vAt - vec2(0, E));
+  vec3 n = cross(dx, dy), eye = toEye(vP);
+  float area = length(n) / (4.0 * E * E);
+  n = n / max(length(n), 1e-12);
+  vec2 m = mind(vAt);
+  float mood = m.x, awake = m.y;
+
+  float dome = smoothstep(${f4(DOME_R * 1.02)}, ${f4(DOME_R * 0.80)}, distance(vAt, uDome.xy));
+  float R = tubeR(vAt.x), across = abs(vAt.y - tubeY(vAt.x)) / R, swallowed = smoothstep(-0.15, 0.45, ball(vAt));
+  float tube = max(smoothstep(1.5, 0.7, across) * ends(vAt.x), swallowed), bulge = swallowed;
+  float taut = max(dome * 0.92, bulge * 0.85), shut = shutness();
+  float inPore = max(0.0, 1.0 - b / P0), inside = max(max(0.0, 1.0 - a / R0), inPore);
+  float lips = max(smoothstep(mix(0.20, 0.27, shut), 0.10, a), smoothstep(0.15, 0.065, b));
+
+  // creases of the skin, pulled smooth where it is stretched
+  vec4 pelt = texture(uPelt, vAt * 2.3 + 0.02 * sin(vAt.yx * 9.0));
+  float fine = (1.0 - taut) * mix(1.0, 0.45, lips) * clamp(1.6 - area * 0.5, 0.25, 1.0);
+  vec3 tx = normalize(dx), ty = normalize(dy);
+  n = normalize(n - (tx * (pelt.x - 0.5) + ty * (pelt.y - 0.5)) * 0.34 * fine);
+
+  // hollows are darker
+  float cave = clamp(vCave * 15.0, -0.35, 0.75);
+  float fold = pleats(atan(vAt.y - uHole.y, vAt.x - uHole.x)) * exp(-pow((a - R0) / mix(0.055, 0.100, shut), 2.0));
+  float knot = shut * exp(-pow((a - R0) / 0.035, 2.0));       // the dark middle, where it all draws together
+
+  vec3 base = pigment(vAt, mood), blush = mix(vec3(0.72, 0.22, 0.40), vec3(0.72, 0.07, 0.10), mood);
+  float ink = sacs(vAt, mood) * (1.0 - 0.75 * taut) * (1.0 - lips * 0.8);
+  base = mix(base, mix(vec3(0.05, 0.17, 0.24), vec3(0.40, 0.03, 0.06), mood), ink * 0.55);
+  base *= mix(1.0, 0.86 + 0.22 * pelt.z, fine);
+  base = mix(base, blush, 0.60 * lips + 0.30 * tube * (1.0 - bulge) + 0.45 * dome);
+  base = mix(base, base * 0.55 + vec3(0.42, 0.33, 0.27), 0.55 * bulge + 0.22 * dome * smoothstep(0.4, 0.0, uDome.z));   // stretched pale
+  base = mix(base, base * blush * 1.5, clamp(cave, 0.0, 1.0) * 0.55 + fold * mix(0.45, 0.80, shut));
+
+  float sh = shadow(vP), contact = 1.0;
+  for (int i = 0; i < ${EGGS}; i++) {
+    vec3 d = uEgg[i].xyz - vP; float q = dot(d, d);
+    contact *= 1.0 - 0.7 * smoothstep(-0.1, 0.9, d.z / sqrt(q)) * min(1.0, uEgg[i].w * uEgg[i].w / q);
+  }
+  float open = 1.0 - smoothstep(0.0, 0.55, inside);
+  float wet = mix(0.30, 1.0, max(max(taut, lips), tube * 0.6));
+  vec3 c = flesh(base, n, eye, sh, wet, awake) * (1.0 - max(cave, 0.0) * 0.65) * contact * mix(0.10, 1.0, open) * (1.0 - 0.55 * knot) * (1.0 - 0.30 * fold * shut);
+
+  // light under the skin
+  float beat = 0.75 + 0.25 * sin(uTime * 2.2 + vAt.x * 3.0 + vAt.y * 2.0);
+  vec3 lamp = mix(vec3(0.20, 0.95, 0.80), vec3(1.0, 0.42, 0.14), mood);
+  c += lamp * awake * beat * ink * mix(0.42, 0.24, mood);
+  float core = max(dot(n, eye), 0.0);
+  c += lamp * awake * dome * (0.10 + 0.28 * core * core) * beat;
+  c += mix(AMBER, vec3(1.0, 0.75, 0.45), 0.3) * bulge * bulge * core * core * mix(0.13, 0.42, awake);
+  c += AMBER * uLit * (inPore > 0.0 ? 0.25 + 2.3 * smoothstep(0.1, 0.8, inPore) : 0.0);
+  c += (AMBER * 0.5 + base * 0.6) * uLit * 0.65 * exp(-max(b - P0, 0.0) / 0.040) * step(inPore, 0.0);
+  o = vec4(finish(c), 1);
+}`;
+
+// tentacles, from bud to full grown
+const ARM_VS = HEAD + `
+layout(location=0) in vec2 aAt;           // along 0-1, angle round
+uniform vec3 uNode[${NODES}];
+uniform vec3 uSide;                       // sideways, for a frame that never twists
+uniform vec4 uShape;                      // radius at root and tip, how stiff, how grown
+out vec3 vP, vN, vT, vW;
+out vec4 vAt;                             // along, angle round (cos, sin), stiffness here
+vec3 node(int i) { return i < 0 ? 2.0 * uNode[0] - uNode[1] : i > ${NODES - 1} ? 2.0 * uNode[${NODES - 1}] - uNode[${NODES - 2}] : uNode[i]; }
+vec3 T, W;
+float stiff(float s) { return smoothstep(0.0, 1.0, uShape.z * 1.8 - s * 0.8); }     // it climbs from the root
+vec3 at(float s, float a) {
+  float g = s * ${(NODES - 1).toFixed(1)}; int i = min(int(g), ${NODES - 2}); float f = g - float(i);
+  vec3 A = node(i - 1), B = node(i), C = node(i + 1), D = node(i + 2);
+  vec3 p = 0.5 * (2.0 * B + (C - A) * f + (2.0 * A - 5.0 * B + 4.0 * C - D) * f * f + (3.0 * B - A - 3.0 * C + D) * f * f * f);
+  T = normalize(0.5 * ((C - A) + 2.0 * (2.0 * A - 5.0 * B + 4.0 * C - D) * f + 3.0 * (3.0 * B - A - 3.0 * C + D) * f * f) + 1e-6);
+  W = normalize(uSide - T * dot(T, uSide) + 1e-5);
+  vec3 N = cross(T, W);
+  float t = stiff(s), cap = mix(0.26, 0.06, sqrt(uShape.w)), end = max((s - 1.0 + cap) / cap, 0.0), knob = (s - 0.70) / 0.24, wrinkle = cos(s * 74.0), r = mix(uShape.x, uShape.y, s) * (1.0 + 0.55 * uShape.w * exp(-s * 16.0) + (1.0 - uShape.w) * (0.34 * exp(-knob * knob) - 0.12));
+  r *= sqrt(max(1.0 - end * end, 0.0)) * mix(0.90, 1.12, t) * (1.0 - mix(0.09, 0.015, t) * wrinkle * wrinkle);
+  return p + (W * cos(a) + N * sin(a) * mix(0.80, 1.0, t)) * r;
+}
+void main() {
+  float s = min(aAt.x, 0.9985), a = aAt.y;
+  vec3 ds = at(min(s + 0.004, 0.9995), a) - at(s - 0.004, a), da = at(s, a + 0.03) - at(s, a - 0.03);
+  vN = normalize(cross(da, ds));
+  vP = at(s, a); vT = T; vW = W;
+  vAt = vec4(s, cos(a), sin(a), stiff(s));
+  gl_Position = project(vP);
+}`;
+const ARM_FS = HEAD + `
+in vec3 vP, vN, vT, vW;
+in vec4 vAt;
+uniform vec4 uRoot, uShape;
+uniform sampler2D uMind;
+uniform vec3 uGrid;
+` + SHADE + `
+void main() {
+  vec3 n = normalize(vN), eye = toEye(vP);
+  vec2 m = textureLod(uMind, ((uRoot.xy + uGrid.xy) / uGrid.z + 0.5) / vec2(textureSize(uMind, 0)), 0.0).xy;
+  float mood = m.x, s = vAt.x, t = vAt.w, a = atan(vAt.z, vAt.y), glow = 0.0, grown = uShape.w, suck = smoothstep(0.25, 0.75, grown);
+  vec3 blush = mix(vec3(0.60, 0.20, 0.42), vec3(0.80, 0.09, 0.12), mood), base = pigment(uRoot.xy, mood);
+  vec4 pelt = texture(uPelt, vec2(s * mix(0.5, 1.6, grown), a * 0.16));
+  n = normalize(n - (vT * (pelt.x - 0.5) + vW * (pelt.y - 0.5)) * mix(0.55, 0.15, t));
+  {
+    base = mix(base, blush, smoothstep(0.10, 0.75, s) * 0.9);
+    base *= mix(1.0, 0.72, smoothstep(-0.2, 0.9, vAt.z) * smoothstep(0.08, 0.3, s));                     // darker along the back
+    // suckers down the belly, shrinking with the arm
+    float taper = 1.0 - 0.78 * s, u = -log(taper) * 8.0;
+    float side = vAt.y > 0.0 ? 1.0 : 0.0, belly = smoothstep(0.05, -0.25, vAt.z);
+    vec2 q = vec2(fract(u + side * 0.5) - 0.5, (abs(vAt.y) - 0.42) * 1.25);
+    float d = length(q) / 0.36, on = belly * smoothstep(0.10, 0.22, s) * smoothstep(0.97, 0.88, s) * suck;
+    vec2 e = q / max(length(q), 1e-4) * vec2(1.0, sign(vAt.y));
+    base = mix(base, vec3(0.90, 0.58, 0.48), belly * 0.55 * suck);
+    float slope = (exp(-pow((d - 1.0) / 0.18, 2.0)) - 1.2 * exp(-pow((d - 0.60) / 0.18, 2.0))) * on;
+    n = normalize(n + (vT * e.x + vW * e.y) * slope * 0.8);
+    base = mix(base, blush * 0.38, smoothstep(0.62, 0.32, d) * on * 0.9);
+    base = mix(base, vec3(0.98, 0.74, 0.62), exp(-pow((d - 0.84) / 0.15, 2.0)) * on * 0.6);
+    glow = smoothstep(0.5, 0.0, d) * on * t;
+    base = mix(base, vec3(0.95, 0.55, 0.50), smoothstep(0.5, 1.0, s) * (1.0 - suck) * 0.45);               // buds have pale tips
+  }
+  float sh = shadow(vP + n * 0.012);
+  vec3 c = flesh(base, n, eye, sh, mix(0.75, 1.0, t), m.y);
+  c += blush * max(-dot(n, L), 0.0) * 0.25 * smoothstep(0.3, 1.0, s);
+  c += mix(vec3(0.20, 0.95, 0.80), vec3(1.0, 0.42, 0.14), mood) * glow * m.y * 0.6;
+  c *= mix(0.72, 1.0, smoothstep(0.02, 0.18, s));
+  o = vec4(finish(c), 1);
+}`;
+
+const EGG_VS = HEAD + `
+layout(location=0) in vec3 aN;
+layout(location=1) in vec4 iAt;           // centre, radius
+layout(location=2) in vec4 iWob;          // squash along z, sideways stretch, seed
+out vec3 vP, vN;
+flat out vec4 vC;
+flat out float vSeed;
+void main() {
+  float k = 1.0 + iWob.x, j = 1.0 / sqrt(max(k, 0.3));
+  vec3 s = vec3(j * (1.0 + iWob.y), j * (1.0 - iWob.y), k);
+  vN = normalize(aN / s); vC = iAt; vSeed = iWob.z;
+  vP = iAt.xyz + aN * s * iAt.w;
+  gl_Position = project(vP);
+}`;
+const EGG_FS = HEAD + `
+in vec3 vP, vN;
+flat in vec4 vC;
+flat in float vSeed;
+` + SHADE + `
+void main() {
+  vec3 n = normalize(vN), eye = toEye(vP), q = (vP - vC.xyz) / max(vC.w, 1e-4);
+  float sh = shadow(vP + n * 0.012), nv = clamp(dot(n, eye), 0.0, 1.0), below = smoothstep(0.02, -0.08, vP.z);
+  // jelly: light gathers on the far side, and there is something in it
+  vec3 c = mix(vec3(0.70, 0.10, 0.03), vec3(1.15, 0.36, 0.06), nv) * (0.35 + 0.45 * sh);
+  c += vec3(1.0, 0.42, 0.10) * pow(max(dot(refract(-eye, n, 0.75), -L), 0.0), 3.0) * 0.8 * mix(0.4, 1.0, sh);
+  vec3 yolk = vec3(sin(uTime * 1.3 + vSeed * 9.0), cos(uTime * 1.1 + vSeed * 5.0), 0.4) * 0.26;
+  vec3 v = -eye, k = q - yolk; float b = dot(k, v);
+  float miss = sqrt(max(dot(k, k) - b * b, 0.0));
+  c = mix(c, vec3(0.10, 0.012, 0.03), smoothstep(0.40, 0.24, miss) * 0.85);
+  c = mix(c, vec3(0.95, 0.80, 0.65), pow(1.0 - nv, 3.0) * 0.45);
+  c += vec3(1.0, 0.97, 0.92) * window_(reflect(-eye, n)) * 0.8 * mix(0.2, 1.0, sh) * (1.0 - below);
+  c = mix(c, AMBER * (0.3 + uLit), below * 0.5);
+  o = vec4(finish(c), 1);
+}`;
+
+// start every program before asking about any, so the driver can build them side by side
+function programs(list) {
+  const made = {};
+  for (const [name, sources] of Object.entries(list)) {
+    const p = gl.createProgram();
+    const shaders = sources.map((src, i) => {
+      const s = gl.createShader(i ? gl.FRAGMENT_SHADER : gl.VERTEX_SHADER);
+      gl.shaderSource(s, src); gl.compileShader(s); gl.attachShader(p, s);
+      return s;
+    });
+    gl.linkProgram(p);
+    made[name] = { p, u: {}, shaders };
+  }
+  for (const { p, u, shaders } of Object.values(made)) {
+    if (!gl.getProgramParameter(p, gl.LINK_STATUS) && !gl.isContextLost())
+      throw new Error(shaders.map(s => gl.getShaderInfoLog(s)).join('') + gl.getProgramInfoLog(p));
+    for (let i = gl.getProgramParameter(p, gl.ACTIVE_UNIFORMS); i-- > 0;) {
+      const n = gl.getActiveUniform(p, i).name;
+      u[n.replace('[0]', '')] = gl.getUniformLocation(p, n);
+    }
+  }
+  return made;
+}
+
+// ---------------------------------------------------------------- sound, all made from scratch
+let ac = null, bus, hiss, rub, muted = false;
+function wakeAudio() {
+  if (!ac) {
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) return;
+    ac = new AC();
+    bus = ac.createGain(); bus.gain.value = muted ? 0 : 0.55;
+    const squash = ac.createDynamicsCompressor();
+    bus.connect(squash); squash.connect(ac.destination);
+    hiss = ac.createBuffer(1, ac.sampleRate, ac.sampleRate);
+    const d = hiss.getChannelData(0);
+    for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1;
+    // skin rubbing on skin, for dragging the lump
+    const src = ac.createBufferSource(), f = ac.createBiquadFilter(), g = ac.createGain();
+    src.buffer = hiss; src.loop = true; f.type = 'bandpass'; f.Q.value = 5; g.gain.value = 0;
+    src.connect(f); f.connect(g); g.connect(bus); src.start();
+    rub = { f, g };
+  }
+  if (ac.state !== 'running') ac.resume();
+}
+function envelope(vol, attack, len, at) {
+  const g = ac.createGain();
+  g.gain.setValueAtTime(0.0001, at);
+  g.gain.exponentialRampToValueAtTime(vol, at + attack);
+  g.gain.exponentialRampToValueAtTime(0.0001, at + len);
+  g.connect(bus);
+  return g;
+}
+function tone(from, to, len, vol, type = 'sine', delay = 0, low = 0) {
+  if (!ac || muted) return;
+  const t = ac.currentTime + delay, o = ac.createOscillator();
+  o.type = type; o.frequency.setValueAtTime(from, t); o.frequency.exponentialRampToValueAtTime(to, t + len);
+  let out = o;
+  if (low) { out = ac.createBiquadFilter(); out.type = 'lowpass'; out.frequency.value = low; out.Q.value = 6; o.connect(out); }
+  out.connect(envelope(vol, 0.005, len, t));
+  o.start(t); o.stop(t + len + 0.05);
+}
+function noise(type, from, to, q, len, vol, delay = 0) {
+  if (!ac || muted) return;
+  const t = ac.currentTime + delay, s = ac.createBufferSource(), f = ac.createBiquadFilter();
+  s.buffer = hiss; s.loop = true;
+  f.type = type; f.Q.value = q; f.frequency.setValueAtTime(from, t); f.frequency.exponentialRampToValueAtTime(to, t + len);
+  s.connect(f); f.connect(envelope(vol, 0.004, len, t));
+  s.start(t, Math.random() * 0.8); s.stop(t + len + 0.05);
+}
+const say = {
+  pop(inwards) {
+    if (inwards) { tone(420, 90, 0.16, 0.8); noise('bandpass', 1400, 500, 2, 0.05, 0.5); }
+    else { tone(130, 620, 0.09, 0.8); tone(240, 170, 0.22, 0.25, 'sine', 0.08); noise('bandpass', 900, 2200, 2, 0.04, 0.5); }
+  },
+  slap(p) {
+    tone(between(150, 230), 55, 0.13, 0.5 * p); noise('lowpass', 2800, 300, 1, 0.08, 0.6 * p); noise('bandpass', between(500, 1100), 260, 8, 0.05, 0.3 * p, 0.06);
+  },
+  stiffen() { tone(70, 260, 0.42, 0.22, 'sawtooth', 0, 700); noise('bandpass', 260, 2400, 6, 0.42, 0.5); tone(300, 620, 0.10, 0.25, 'sine', 0.36); },
+  sprout() { for (let i = 0; i < 9; i++) { const d = i * 0.24 + Math.random() * 0.08; noise('bandpass', 220 + i * 60, 420 + i * 130, 9, 0.16, 0.38, d); tone(80 + i * 16, 105 + i * 20, 0.20, 0.13, 'sawtooth', d, 500); } },
+  droop() { tone(320, 60, 0.50, 0.28, 'triangle'); noise('bandpass', 1300, 220, 5, 0.40, 0.4); },
+  twang(p) { tone(210, 150, 0.35, 0.4 * p, 'triangle'); noise('bandpass', 700, 400, 6, 0.08, 0.3 * p); },
+  squelch(p = 1) { for (let i = 0; i < 4; i++) noise('bandpass', between(260, 520), between(700, 1500), 9, between(0.05, 0.10), 0.7 * p, i * between(0.04, 0.07)); },
+  clench() { tone(95, 52, 0.38, 0.28, 'sawtooth', 0, 420); noise('bandpass', 900, 240, 7, 0.30, 0.55); },
+  relax() { noise('bandpass', 220, 760, 5, 0.34, 0.45); tone(58, 88, 0.30, 0.22, 'sawtooth', 0, 300); },
+  plop() { tone(190, 760, 0.08, 0.7); noise('bandpass', 700, 1700, 4, 0.05, 0.4); },
+  gulp() { tone(330, 85, 0.20, 0.7); tone(150, 70, 0.16, 0.4, 'sine', 0.16); },
+};
+
+// ---------------------------------------------------------------- the creature
+let hx = 1.6, hy = 1, time = 0, lastTouch = -9;
+const CELL = 0.06;
+let GW = 0, GH = 0, gx = 0, gy = 0, ux, uy, uz, vx, vy, vz, mood, wake, moodTo, wakeTo, swells, sheetData, mindData;
+const dome = { x: 0, y: 0, on: 0, d: 0, v: 0, strain: 0, tx: 0, ty: 0, lx: 0, ly: 0, lvx: 0, lvy: 0, swell: 1, sv: 0 };
+const tube = { a: -1, b: 1, y: -0.5, value: 0.25, x: 0, v: 0, press: 0, waves: [], next: 3 };
+const hole = { x: 0, y: 0, open: false, r: 0.006, v: 0, twist: 0, tv: 0, held: false };
+const pore = { x: 0, y: 0, light: 0, r: 0.02, v: 0, gape: 0, fit: 0, busy: 0, queue: 0, held: false };
+const cluster = { x: 0, y: 0, rigid: false, since: 9, arms: [], pulls: new Map(), slaps: 0 };
+let yTop = 1, yBottom = -1;     // how far eggs may roll
+let rings = [], fronts = [], eggs = [];
+
+const tubeY = x => tube.y + 0.035 * Math.sin((x - tube.a) * 4.2);
+const lumpAt = v => mix(tube.a + 0.12, tube.b - 0.12, v);
+function sample(A, x, y) {
+  const i = clamp((x + gx) / CELL, 0, GW - 1.001), j = clamp((y + gy) / CELL, 0, GH - 1.001);
+  const a = i | 0, b = j | 0, f = i - a, g = j - b, k = a + b * GW;
+  return (A[k] * (1 - f) + A[k + 1] * f) * (1 - g) + (A[k + GW] * (1 - f) + A[k + GW + 1] * f) * g;
+}
+function near(x, y, size, fn) {
+  const R = size * 2.2;
+  const i0 = Math.max(1, Math.ceil((x - R + gx) / CELL)), i1 = Math.min(GW - 2, Math.floor((x + R + gx) / CELL));
+  const j0 = Math.max(1, Math.ceil((y - R + gy) / CELL)), j1 = Math.min(GH - 2, Math.floor((y + R + gy) / CELL));
+  for (let j = j0; j <= j1; j++) for (let i = i0; i <= i1; i++) {
+    const dx = i * CELL - gx - x, dy = j * CELL - gy - y;
+    fn(i + j * GW, Math.exp(-(dx * dx + dy * dy) / (size * size)), dx, dy);
+  }
+}
+const thump = (x, y, size, v) => near(x, y, size, (k, g) => { vz[k] += v * g; });
+function ring(x, y, power) { rings.push({ x, y, t: 0, power: power * RIPPLE, hit: new Set() }); if (rings.length > 6) rings.shift(); }
+// a change of heart spreads through the skin from where it was caused
+const spread = (x, y, field, to) => fronts.push({ x, y, field, to, t: 0 });
+
+// roughly the same shape the shader draws, for things that lie or roll on it
+function ground(x, y) {
+  let z = sample(uz, x, y);
+  let r = hyp(x - dome.x, y - dome.y);
+  if (r < DOME_R * 1.5) {
+    const q = 1 - r * r / (DOME_R * DOME_R), h = DOME_H * 0.5 * (q + Math.sqrt(q * q + 0.012)), m = h - DOME_H * (1.22 - 1.12 * dome.d);
+    z += (h - m - Math.sqrt(m * m + 0.0005)) * smooth(DOME_R * 1.5, DOME_R, r);
+  }
+  if (x > tube.a - 0.05 && x < tube.b + 0.05 && Math.abs(y - tube.y) < 0.42) {
+    const l = Math.exp(-(((x - tube.x) / 0.095) ** 2)), R = 0.06 + 0.066 * l, q = Math.abs(y - tubeY(x)) / R;
+    z += 1.3 * R * Math.exp(-0.75 * q * q * q) * smooth(-0.09, 0.09, Math.min(x - tube.a, tube.b - x));
+  }
+  r = hyp(x - hole.x, y - hole.y);
+  if (r < 0.29) z += 0.080 * Math.exp(-(((r - 0.10) / 0.062) ** 2));
+  r = hyp(x - pore.x, y - pore.y);
+  if (r < 0.20) z += 0.055 * smooth(0.20, 0.07, r) - 0.03 * smooth(0.06, 0.0, r);
+  const a = (x - cluster.x) ** 2 + (y - cluster.y) ** 2;
+  if (a > 0.19) return z;
+  const b = (Math.sqrt(a) - 0.235) / 0.055;
+  return z + 0.060 * Math.exp(-a * a / 0.00070) - 0.016 * Math.exp(-b * b);
+}
+
+// ---------------------------------------------------------------- hands
+const fingers = new Map();
+// a spot on the screen -> a spot on the creature at height z
+function pick(sx, sy, z = 0) {
+  const Y = sy * hy, y = (Y * (1 - z * CT * PERSP) - z * ST) / (CT - Y * ST * PERSP);
+  return [sx * hx * (1 - (z * CT - y * ST) * PERSP), y];
+}
+function toScreen(x, y, z) {
+  const w = 1 - (z * CT - y * ST) * PERSP;
+  return [x / w / hx, (y * CT + z * ST) / w / hy];
+}
+function aim(sx, sy) {
+  const far = (x, y, z) => { const [a, b] = toScreen(x, y, z); return hyp((a - sx) * hx, (b - sy) * hy); };
+  if (nearestArm(far)[1] < 0.06 || far(cluster.x, cluster.y, 0.06) < 0.19) return 'arms';
+  let [x, y] = pick(sx, sy, 0.06);
+  if (hyp(x - dome.x, y - dome.y) < DOME_R * 1.05) return 'dome';
+  if (hyp(x - hole.x, y - hole.y) < 0.20) return 'hole';
+  if (hyp(x - pore.x, y - pore.y) < 0.14) return 'pore';
+  if (x > tube.a - 0.08 && x < tube.b + 0.08 && Math.abs(y - tubeY(x)) < 0.15) return 'tube';
+  return 'skin';
+}
+function place(e) {
+  const sx = e.clientX / innerWidth * 2 - 1, sy = 1 - e.clientY / innerHeight * 2, [x, y] = pick(sx, sy);
+  let f = fingers.get(e.pointerId);
+  if (!f || f.gone) {
+    f = { x, y, vx: 0, vy: 0, on: 0, press: 0, down: false, since: 0, gone: false, target: 'skin', far: 0 };
+    fingers.set(e.pointerId, f);
+  }
+  f.sx = sx; f.sy = sy; f.tx = x; f.ty = y; lastTouch = time;
+  if (f.down) f.far = Math.max(f.far, hyp(e.clientX - f.cx, e.clientY - f.cy));
+  else f.over = aim(sx, sy);
+  return f;
+}
+// the arm, and the place along it, closest to a spot
+function nearestArm(far) {
+  let best = null, d = Infinity, at = 0;
+  for (const arm of cluster.arms) for (let i = 2; i < NODES; i++) {
+    const e = far(arm.p[i * 3], arm.p[i * 3 + 1], arm.p[i * 3 + 2]);
+    if (e < d) { d = e; best = arm; at = i; }
+  }
+  return [best, d, at];
+}
+const CURSOR = { skin: 'default', dome: 'pointer', hole: 'pointer', pore: 'pointer', tube: 'grab', arms: 'grab' };
+let used = false;
+canvas.addEventListener('pointermove', e => {
+  const f = place(e);
+  canvas.style.cursor = f.down && CURSOR[f.target] === 'grab' ? 'grabbing' : CURSOR[f.down ? f.target : f.over];
+});
+canvas.addEventListener('pointerdown', e => {
+  wakeAudio();
+  const f = place(e);
+  f.down = true; f.since = time; f.far = 0; f.cx = e.clientX; f.cy = e.clientY; f.target = aim(f.sx, f.sy);
+  try { canvas.setPointerCapture(e.pointerId); } catch {}
+  if (f.target === 'dome') pressDome(f.tx - dome.x, f.ty - dome.y);
+  else if (f.target === 'hole') clench();
+  else if (f.target === 'pore') pinch();
+  else if (f.target === 'tube') say.squelch(0.5);
+  else if (f.target === 'arms') {
+    const [arm, , at] = nearestArm((x, y, z) => { const [a, b] = toScreen(x, y, z); return hyp((a - f.sx) * hx, (b - f.sy) * hy); });
+    cluster.pulls.set(f, { arm, at: at > 7 ? NODES - 1 : Math.max(4, at) }); say.squelch(0.3);
+  }
+  if (!used) { used = true; setTimeout(() => hint.classList.add('gone'), 7000); }
+});
+function release(e, cancelled) {
+  const f = fingers.get(e.pointerId);
+  if (!f) return;
+  if (f.down) {
+    const tap = !cancelled && f.far < 8 && time - f.since < 0.35;
+    const others = t => [...fingers.values()].some(g => g !== f && g.down && g.target === t);
+    if (f.target === 'hole') { if (!others('hole')) unclench(); }
+    else if (f.target === 'pore') { if (!others('pore')) unpinch(); }
+    else if (f.target === 'tube') settleLump();
+    else if (f.target === 'arms') {
+      cluster.pulls.delete(f);
+      if (tap) rouse(); else if (cluster.rigid) say.twang(1); else for (const a of cluster.arms) a.down = false;
+    }
+    else if (f.target === 'skin' && !cancelled) ring(f.tx, f.ty, 0.5);
+  }
+  f.down = false; f.target = 'skin'; lastTouch = time;
+  if (e.pointerType !== 'mouse' || cancelled) f.gone = true;
+}
+canvas.addEventListener('pointerup', e => release(e, false));
+canvas.addEventListener('pointercancel', e => release(e, true));
+canvas.addEventListener('pointerleave', e => { const f = fingers.get(e.pointerId); if (f && !f.down) f.gone = true; });
+canvas.addEventListener('contextmenu', e => e.preventDefault());
+
+const GIVE = { skin: 1, dome: 0.12, hole: 0.45, pore: 0.35, tube: 0.25, arms: 0 };    // how much of a press reaches the sheet
+function moveFingers(dt) {
+  for (const [id, f] of fingers) {
+    const ease = 1 - Math.exp(-dt * 30), mx = (f.tx - f.x) * ease, my = (f.ty - f.y) * ease;
+    f.x += mx; f.y += my; f.vx = mx / dt; f.vy = my / dt;
+    f.press += ((f.down ? GIVE[f.target] : 0) - f.press) * (1 - Math.exp(-dt * (f.down ? 14 : 40)));
+    f.on += ((f.gone ? 0 : 1) - f.on) * (1 - Math.exp(-dt * 10));
+    if (f.gone && f.on < 0.01) fingers.delete(id);
+    if (f.press > 0.001 || f.down) near(f.x, f.y, 0.17, (k, g, dx, dy) => {
+      const w = g * f.press, h = 1 / (1 + w * 30 * dt);
+      vx[k] = (vx[k] + (f.vx * w * 24 - dx * w * 90) * dt) * h;
+      vy[k] = (vy[k] + (f.vy * w * 24 - dy * w * 90) * dt) * h;
+      vz[k] += (-0.15 - uz[k]) * 1500 * w * dt;
+    });
+  }
+}
+
+// ---------------------------------------------------------------- blister
+function pressDome(dx, dy) {
+  dome.on = 1 - dome.on; dome.strain = 0.11;
+  const k = 0.42 / DOME_R;
+  dome.tx = clamp(dx * k, -0.4, 0.4); dome.ty = clamp(dy * k, -0.4, 0.4);
+  $('kBlister').setAttribute('aria-pressed', !!dome.on);
+}
+function moveDome(dt) {
+  if (dome.strain > 0) {          // it resists...
+    dome.strain -= dt;
+    dome.v += ((dome.on ? 0.42 : 1.10) - dome.d) * 1400 * dt; dome.v *= Math.exp(-dt * 34);
+    if (dome.strain <= 0) {       // ...then gives way all at once
+      dome.v += dome.on ? 13 : -21;
+      say.pop(dome.on); 
+      thump(dome.x, dome.y, 0.24, (dome.on ? -2.6 : 2.8) * RIPPLE); ring(dome.x, dome.y, 0.55);
+      dome.sv += dome.on ? -3 : 7;
+      spread(dome.x, dome.y, wakeTo, dome.on);
+    }
+  } else {
+    const w = 34;
+    dome.v += ((dome.on - dome.d) * w * w - 2 * DOME_JIG * w * dome.v) * dt;
+  }
+  dome.d = clamp(dome.d + dome.v * dt, -0.25, 1.14);
+  const fade = Math.exp(-dt * 5); dome.tx *= fade; dome.ty *= fade;
+  // the jelly inside lags behind the skin around it, and leans towards a nearby finger
+  let gx_ = -sample(vx, dome.x, dome.y) * 0.9, gy_ = -sample(vy, dome.x, dome.y) * 0.9;
+  for (const f of fingers.values()) {
+    const dx = f.x - dome.x, dy = f.y - dome.y, s = f.on * smooth(0.65, 0.2, hyp(dx, dy)) * 0.7;
+    gx_ += dx * s; gy_ += dy * s;
+  }
+  const W = 24, c = 2 * 0.13 * W;
+  dome.lvx += ((gx_ - dome.lx) * W * W - c * dome.lvx) * dt; dome.lvy += ((gy_ - dome.ly) * W * W - c * dome.lvy) * dt;
+  dome.lx = clamp(dome.lx + dome.lvx * dt, -0.7, 0.7); dome.ly = clamp(dome.ly + dome.lvy * dt, -0.7, 0.7);
+  const full = 1 + 0.05 * breath + Math.max(0, -dome.d) * 0.6;
+  dome.sv += ((full - dome.swell) * 900 - 7 * dome.sv + sample(vz, dome.x, dome.y) * -18) * dt;
+  dome.swell = clamp(dome.swell + dome.sv * dt, 0.7, 1.45);
+}
+
+// ---------------------------------------------------------------- lump
+function setLump(v) { tube.value = clamp(v, 0, 1); $('kLump').value = Math.round(tube.value * 100); }
+function gulpWave(x, dir, amp) { tube.waves.push({ x, dir, amp, t: 0 }); if (tube.waves.length > WAVES) tube.waves.shift(); }
+function settleLump() {
+  gulpWave(tube.x, -1, 0.026); gulpWave(tube.x, 1, 0.026);
+  thump(tube.x, tubeY(tube.x), 0.13, 0.7 * RIPPLE); say.squelch(0.8);
+}
+function moveLump(dt) {
+  let held = null;
+  for (const f of fingers.values()) if (f.down && f.target === 'tube') held = f;
+  if (held) {
+    const [x] = pick(held.sx, held.sy, 0.12);
+    setLump((x - lumpAt(0)) / (lumpAt(1) - lumpAt(0)));
+  }
+  const w = held ? 24 : 17, z = held ? 0.55 : 0.24;
+  tube.v += ((lumpAt(tube.value) - tube.x) * w * w - 2 * z * w * tube.v) * dt;
+  const step = tube.v * dt;
+  tube.x = clamp(tube.x + step, tube.a + 0.05, tube.b - 0.05);
+  tube.press += ((held ? 1 : 0) - tube.press) * (1 - Math.exp(-dt * 16));
+  if (Math.abs(tube.v) > 0.02)    // the skin is dragged along
+    near(tube.x, tubeY(tube.x), 0.16, (k, g) => { vx[k] += tube.v * g * 13 * dt; vz[k] += Math.abs(tube.v) * g * 2.5 * dt; });
+  tube.next -= dt * mix(0.6, 2.2, tube.value);
+  if (tube.next < 0) { tube.next = between(3, 5); if (!held && !calm.matches) gulpWave(tube.a, 1, 0.016); }
+  for (const g of tube.waves) {
+    g.t += dt; g.x += g.dir * dt * 0.95;
+    if (g.amp > 0.02) thump(g.x, tubeY(g.x), 0.08, 3 * dt);
+  }
+  tube.waves = tube.waves.filter(g => g.t < 1.8);
+  if (rub) {
+    const s = held && !muted ? Math.abs(tube.v) : 0;
+    rub.g.gain.setTargetAtTime(Math.min(0.30, s * 0.16), ac.currentTime, 0.03);
+    rub.f.frequency.setTargetAtTime(240 + Math.min(900, s * 330) + 90 * Math.sin(tube.x * 70), ac.currentTime, 0.02);
+  }
+}
+
+// ---------------------------------------------------------------- sphincter: open or shut, nothing more
+function clench() { if (!hole.held) { hole.held = true; hole.tv += 7; say.clench(); } }
+function unclench() {
+  if (!hole.held) return;
+  hole.held = false; hole.open = !hole.open;
+  if (hole.open) { hole.v += 0.9; say.relax(); thump(hole.x, hole.y, 0.2, 1.3 * RIPPLE); }
+  else { hole.v -= 0.4; say.squelch(0.7); thump(hole.x, hole.y, 0.2, -1.1 * RIPPLE); }
+  ring(hole.x, hole.y, 0.4);
+  $('kHole').setAttribute('aria-checked', hole.open);
+}
+function moveHole(dt) {
+  const want = hole.held ? (hole.open ? 0.030 : 0.003) : hole.open ? 0.096 + 0.006 * breath : 0.0065 + 0.0015 * breath;
+  if (hole.held || !hole.open) {                 // the skin around is drawn in towards it
+    const pull = hole.held ? 80 : 22;
+    near(hole.x, hole.y, 0.26, (k, g, dx, dy) => { vx[k] -= dx * g * pull * dt; vy[k] -= dy * g * pull * dt; if (hole.held) vz[k] -= 9 * g * dt; });
+  }
+  hole.v += ((want - hole.r) * 420 - 10 * hole.v) * dt;
+  hole.r += hole.v * dt;
+  if (hole.r < 0.003) { hole.r = 0.003; hole.v = Math.max(0, hole.v); }
+  hole.r = Math.min(hole.r, 0.125);
+  hole.tv += (((hole.held ? 0.95 : hole.open ? 0 : 0.28) - hole.twist) * 260 - 9 * hole.tv) * dt;
+  hole.twist += hole.tv * dt;
+}
+
+// ---------------------------------------------------------------- pore: where the balls live
+function pinch() { if (!pore.held) { pore.held = true; say.squelch(0.4); } }
+function unpinch() {
+  if (!pore.held) return;
+  pore.held = false;
+  if (eggs.length + pore.queue < EGGS) pore.queue++;
+  else for (const b of eggs) b.full = Math.min(b.full, 0);       // all out already: call them home
+}
+function girth(z) { const d = z - 0.045; return Math.abs(d) < EGG_R ? Math.sqrt(EGG_R * EGG_R - d * d) + 0.012 : 0; }
+function movePore(dt) {
+  pore.gape -= dt; pore.busy -= dt;
+  let want = 0.022 + 0.004 * breath;
+  for (const f of fingers.values()) want = mix(want, 0.040, f.on * smooth(0.45, 0.1, hyp(f.x - pore.x, f.y - pore.y)));
+  for (const b of eggs) if (b.state === 'roll' && b.full < 0) want = Math.max(want, 0.055 * smooth(0.5, 0.15, hyp(b.x - pore.x, b.y - pore.y)));
+  if (pore.gape > 0) want = 0.070;
+  if (pore.held) {
+    want = 0.009;
+    near(pore.x, pore.y, 0.18, (k, g, dx, dy) => { vx[k] -= dx * g * 70 * dt; vy[k] -= dy * g * 70 * dt; vz[k] -= 6 * g * dt; });
+  }
+  if (pore.fit && !pore.held) {
+    pore.r += (Math.max(pore.fit, 0.02) - pore.r) * (1 - Math.exp(-dt * 40)); pore.v = 0;
+  } else {
+    pore.v += ((want - pore.r) * 420 - 8.5 * pore.v) * dt;
+    pore.r += pore.v * dt;
+  }
+  pore.fit = 0;
+  if (pore.r < 0.006) { pore.r = 0.006; pore.v = Math.max(0, pore.v); }
+  pore.r = Math.min(pore.r, 0.085);
+  const left = 1 - eggs.length / EGGS;           // it glows with the balls still inside
+  pore.light += ((0.12 + 0.75 * left) * (0.9 + 0.15 * breath) - pore.light) * (1 - Math.exp(-dt * 5));
+  if (pore.queue && !pore.held && pore.busy <= 0) {
+    pore.queue--; pore.busy = 0.8;
+    eggs.push({ x: pore.x, y: pore.y, z: -0.24, vx: 0, vy: 0, vz: 0, state: 'out', t: 0, sq: 0, sv: 0, seed: Math.random(), full: 0 });
+  }
+}
+
+// ---------------------------------------------------------------- eggs
+function moveEggs(dt) {
+  for (const b of eggs) {
+    b.t += dt;
+    if (b.state === 'out') {
+      const s = Math.min(1, b.t / 0.75);
+      b.z = mix(-0.24, 0.105, s * s * s); pore.fit = Math.max(pore.fit, girth(b.z)); b.sq = 0.35 * Math.sin(s * Math.PI);
+      if (pore.held) { b.t = Math.min(b.t, 0.4); pore.fit = 0; }
+      if (s >= 1) {
+        const a = Math.atan2(-pore.y, -pore.x) + between(-0.9, 0.9), v = between(0.55, 0.95);
+        b.vx = Math.cos(a) * v; b.vy = Math.sin(a) * v; b.vz = 1.7; b.state = 'roll'; b.full = between(...HOME); b.sv = 9;
+        pore.gape = 0.12; ring(pore.x, pore.y, 0.25); say.plop();
+      }
+      continue;
+    }
+    if (b.state === 'in') {
+      const s = Math.min(1, b.t / 0.55), k = 1 - Math.exp(-dt * 16);
+      b.x += (pore.x - b.x) * k; b.y += (pore.y - b.y) * k; b.z = mix(b.z0, -0.24, s * s); b.sq = 0.3 * Math.sin(s * Math.PI);
+      pore.fit = Math.max(pore.fit, girth(b.z));
+      if (s >= 1) { b.state = 'gone'; pore.v = -0.4; pore.busy = 0.6; }
+      continue;
+    }
+    b.full -= dt;
+    const zs = ground(b.x, b.y), floor = zs + EGG_R * (1 + b.sq);
+    b.vz -= 7.5 * dt; b.z += b.vz * dt;
+    if (b.z < floor) {
+      if (b.vz < -0.3) { thump(b.x, b.y, 0.08, b.vz * 0.8); b.sv += b.vz * 9; b.vz *= -0.45; } else b.vz = 0;
+      b.z = floor;
+      const E = 0.02;
+      b.vx -= clamp((ground(b.x + E, b.y) - ground(b.x - E, b.y)) / (2 * E), -1.5, 1.5) * 6 * dt;
+      b.vy -= clamp((ground(b.x, b.y + E) - ground(b.x, b.y - E)) / (2 * E), -1.5, 1.5) * 6 * dt;
+      const drag = Math.exp(-dt * 1.0); b.vx *= drag; b.vy *= drag;
+      near(b.x, b.y, 0.08, (k, g) => { vz[k] -= 6 * g * dt; });
+      const dx = pore.x - b.x, dy = pore.y - b.y, d = hyp(dx, dy) + 1e-4;
+      if (b.full < 0 && !pore.held) {        // it wants them back
+        const pull = (0.9 + 5.5 * smooth(0.34, 0.20, d)) * Math.min(3, 1 - b.full * 0.12);      // up the side of the crater, and harder the longer it takes
+        const cx = b.x - cluster.x, cy = b.y - cluster.y, c = hyp(cx, cy) + 1e-4;
+        if (c < 0.42 && cx * dx + cy * dy < 0) {           // round the tentacles, not through them
+          const turn = (cx * dy - cy * dx < 0 ? -1 : 1) * 2.5 * smooth(0.42, 0.25, c);
+          b.vx += (-cy * turn + cx * 2) / c * dt; b.vy += (cx * turn + cy * 2) / c * dt;
+        }
+        if (b.full < -1 && d > 0.22 && hyp(b.vx, b.vy) < 0.2 && Math.random() < dt * 1.5) {
+          b.vx = dx / d * 0.9; b.vy = dy / d * 0.9; b.vz = 2.2; b.sv += 8; say.plop();       // stuck in the dented blister, or behind the lump: hop
+        }
+        const calmly = Math.exp(-dt * 1.5); b.vx *= calmly; b.vy *= calmly;
+        b.vx += dx / d * pull * dt; b.vy += dy / d * pull * dt;
+        if (d < 0.09 && pore.busy <= 0) { b.state = 'in'; b.t = 0; b.z0 = b.z; pore.busy = 1; say.gulp(); }
+      }
+    }
+    if (hole.r > 0.02) {                                     // kept out of the open sphincter
+      const dx = b.x - hole.x, dy = b.y - hole.y, d = hyp(dx, dy) + 1e-4, pen = hole.r + 0.10 - d;
+      if (pen > 0) { b.vx += dx / d * pen * 160 * dt; b.vy += dy / d * pen * 160 * dt; }
+    }
+    for (const f of fingers.values()) {
+      const dx = b.x - f.x, dy = b.y - f.y, d = hyp(dx, dy) + 1e-4, pen = 0.13 - d;
+      if (pen > 0 && b.z < zs + 0.2) { b.vx += (dx / d * pen * 240 + f.vx * 3) * dt * f.on; b.vy += (dy / d * pen * 240 + f.vy * 3) * dt * f.on; }
+    }
+    for (const { p, g } of cluster.arms) for (let i = 2; i < NODES; i++) {      // shoved aside by the tentacles
+      const dx = b.x - p[i * 3], dy = b.y - p[i * 3 + 1], dz = b.z - p[i * 3 + 2], d = hyp(dx, dy, dz) + 1e-4, pen = mix(0.074, 0.082, g) - d;
+      if (pen > 0) { b.vx += dx / d * pen * 220 * dt; b.vy += dy / d * pen * 220 * dt; }
+    }
+    for (const r of rings) {
+      const dx = b.x - r.x, dy = b.y - r.y, d = hyp(dx, dy) + 1e-4;
+      if (r.hit.has(b) || d > r.t * WAVE) continue;
+      r.hit.add(b);
+      const kick = r.power * Math.exp(-d * 1.1);
+      b.vx += dx / d * kick * 0.6; b.vy += dy / d * kick * 0.6; b.vz += kick * 1.2; b.sv += kick * 8;
+    }
+    for (const c of eggs) {
+      if (c === b || c.state !== 'roll') continue;
+      const dx = b.x - c.x, dy = b.y - c.y, d = hyp(dx, dy, b.z - c.z) + 1e-4, pen = 2 * EGG_R - d;
+      if (pen > 0) { b.vx += dx / d * pen * 220 * dt; b.vy += dy / d * pen * 220 * dt; c.vx -= dx / d * pen * 220 * dt; c.vy -= dy / d * pen * 220 * dt; }
+    }
+    const v = hyp(b.vx, b.vy), cap = Math.min(1, 2.4 / (v || 1));
+    b.vx *= cap; b.vy *= cap; b.x += b.vx * dt; b.y += b.vy * dt;
+    const X = hx * (1 + b.y * ST * PERSP) - EGG_R * 1.4;
+    if (Math.abs(b.x) > X) { b.x = clamp(b.x, -X, X); b.vx *= -0.6; }
+    if (b.y > yTop || b.y < yBottom) { b.y = clamp(b.y, yBottom, yTop); b.vy *= -0.6; }
+    b.sv += (-b.sq * 1100 - 7 * b.sv) * dt; b.sq = clamp(b.sq + b.sv * dt, -0.35, 0.45);
+  }
+  eggs = eggs.filter(b => b.state !== 'gone');
+}
+
+// ---------------------------------------------------------------- tentacles: ropes of beads, dressed in flesh by the shader
+const girthAt = (g, s) => ARM_R * mix(mix(0.66, 1, g), mix(0.62, 0.27, g), s);     // from fat little bud to tapering arm
+function growArms() {
+  cluster.pulls.clear();
+  cluster.arms = Array.from({ length: ARMS }, (_, i) => {
+    const mid = i === ARMS - 1, phi = mid ? 1.2 : (i + 0.25 * Math.sin(i * 5)) / (ARMS - 1) * Math.PI * 2 + 0.3, out = mid ? 0 : 0.108;
+    const len = mix(...ARM_LEN, (i * 0.618) % 1), lean = mid ? 0.08 : 0.30 + 0.16 * Math.sin(i * 2.7), seg = len / (NODES - 1);
+    // how it stands: leaning out, sweeping round, with a hooked tip
+    const rest = [0, 0, 0]; let x = 0, y = 0, z = 0;
+    for (let k = 1; k < NODES; k++) {
+      const s = k / (NODES - 1), a = lean + 0.95 * s * s * s, b = phi + 0.7 * s * s;
+      x += Math.cos(b) * Math.sin(a) * seg; y += Math.sin(b) * Math.sin(a) * seg; z += Math.cos(a) * seg;
+      rest.push(x, y, z);
+    }
+    const arm = { x: cluster.x + Math.cos(phi) * out, y: cluster.y + Math.sin(phi) * out, phi, len, seg, rest, seed: i * 1.7, delay: (i * 3 % ARMS) * 0.11,
+                  g: cluster.rigid ? 1 : 0, t: cluster.rigid ? 1 : 0,       // how grown, how stiff
+                  p: new Float32Array(NODES * 3), q: new Float32Array(NODES * 3), floor: new Float32Array(NODES), down: true };
+    for (let k = 0; k < NODES; k++) {
+      const flat = Math.max(0, k - 1) * seg * BUD;
+      arm.p.set(cluster.rigid ? [arm.x + rest[k * 3], arm.y + rest[k * 3 + 1], rest[k * 3 + 2]]
+                              : [arm.x + Math.cos(phi) * flat, arm.y + Math.sin(phi) * flat, k ? 0.09 : 0], k * 3);
+    }
+    arm.q.set(arm.p);
+    return arm;
+  });
+}
+function rouse() {
+  cluster.rigid = !cluster.rigid; cluster.slaps = 0; cluster.since = 0;
+  if (cluster.rigid) { say.sprout(); cluster.taut = false; thump(cluster.x, cluster.y, 0.2, 1.6 * RIPPLE); }
+  else { say.droop(); for (const a of cluster.arms) a.down = false; }
+  spread(cluster.x, cluster.y, moodTo, cluster.rigid ? 1 : 0);
+  $('kArms').setAttribute('aria-checked', cluster.rigid);
+}
+function moveArms(dt) {
+  const n = NODES - 1, alive = calm.matches ? 0.15 : 1, lively = mix(0.6, 1.9, tube.value);
+  cluster.since += dt;
+  if (cluster.rigid && !cluster.taut && cluster.arms.every(a => a.t > 0.5)) {        // the moment they all stand to attention
+    cluster.taut = true; say.stiffen(); ring(cluster.x, cluster.y, 0.7); thump(cluster.x, cluster.y, 0.2, 2.2 * RIPPLE);
+  }
+  const bx = sample(ux, cluster.x, cluster.y), by = sample(uy, cluster.x, cluster.y), bz = sample(uz, cluster.x, cluster.y);
+  for (const arm of cluster.arms) {
+    // up: swelling out in heaves, floppy until nearly full size. Down: going limp first, then drawing back in
+    if (cluster.rigid) {
+      if (cluster.since > arm.delay) arm.g = Math.min(1, arm.g + dt / GROW * (1 + 0.75 * alive * Math.sin(time * 7 + arm.seed)));
+      const t = smooth(0.50, 1, arm.g); arm.t += clamp(t - arm.t, -3.4 * dt, 2.4 * dt);
+    } else {
+      arm.t = Math.max(0, arm.t - 3.4 * dt);
+      if (cluster.since > 0.8 + arm.delay) arm.g = Math.max(0, arm.g - dt / SHRINK);
+    }
+    const g = arm.g, size = mix(BUD, 1, g), seg = arm.seg * size, { p, q, rest, floor, seed, phi } = arm, cx = Math.cos(phi), cy = Math.sin(phi);
+    let pull = null, pf = null;
+    for (const [f, h] of cluster.pulls) if (h.arm === arm && f.far >= 8) { pull = h; pf = f; }
+    let reach = null, eager = 0;                 // limp tips grope towards a finger; stiff ones shiver at it
+    for (const f of fingers.values()) {
+      const e = f.on * smooth(0.40, 0.10, hyp(f.x - p[n * 3], f.y - p[n * 3 + 1]));
+      if (e > eager && !f.down) { eager = e; reach = f; }
+    }
+    const falling = (q[n * 3 + 2] - p[n * 3 + 2]) / dt;
+    for (let i = 1; i < NODES; i++) {
+      const k = i * 3, s = i / n, t = smooth(0, 1, arm.t * 1.8 - s * 0.8), x = p[k], y = p[k + 1], z = p[k + 2], loose = 1 - t;
+      const spring = RIGID * t * mix(1.6, 0.55, s) * (pull ? 0.35 : 1), damp = Math.exp(-dt * mix(2.6, 5.5, t));
+      const sway = Math.sin(time * 1.1 * lively + seed + s * 3) * 0.022 * size * alive + (reach ? Math.sin(time * 55 + seed * 9) * 0.006 * eager : 0);
+      let ax = (arm.x + bx + rest[k] * size - cy * sway * s - x) * spring, ay = (arm.y + by + rest[k + 1] * size + cx * sway * s - y) * spring, az = (bz + rest[k + 2] * size - z) * spring - HEAVY * loose;
+      const curl = Math.sin(seed * 4 + s * 7.5 + Math.sin(time * 0.35 * lively + seed) * 1.6 * alive) * 0.17 * size * smooth(0.05, 0.65, s);
+      const off = (x - arm.x - bx) * -cy + (y - arm.y - by) * cx, wr = (curl - off) * 150 * loose;      // limp ones lie in slow curls
+      ax += (cx * 3.5 * s) * loose - cy * wr; ay += (cy * 3.5 * s) * loose + cx * wr;
+      az += Math.max(0, Math.sin(time * 0.9 * lively + seed * 3)) ** 6 * mix(11, 15, g) * s * s * loose * alive;
+      if (reach) {
+        const e = eager * loose * smooth(0.4, 1, s);
+        ax += (reach.x - x) * 60 * e; ay += (reach.y - y) * 60 * e; az += 14 * e;
+      }
+      p[k] = x + (x - q[k]) * damp + ax * dt * dt; p[k + 1] = y + (y - q[k + 1]) * damp + ay * dt * dt; p[k + 2] = z + (z - q[k + 2]) * damp + az * dt * dt;
+      q[k] = x; q[k + 1] = y; q[k + 2] = z;
+      floor[i] = ground(p[k], p[k + 1]) + girthAt(g, s) * 0.85 - (i < 5 ? 0.02 * (5 - i) * size : 0);
+    }
+    let tx, ty, tz;
+    if (pull) {
+      const k = pull.at * 3, far = arm.len * size * pull.at / n;
+      [tx, ty] = pick(pf.sx, pf.sy, clamp(p[k + 2], 0, 0.45));
+      let dx = tx - arm.x, dy = ty - arm.y; const d = hyp(dx, dy) + 1e-5, c = Math.min(1, far * 1.3 / d);
+      tx = arm.x + dx * c; ty = arm.y + dy * c; tz = 0.06 + Math.sqrt(Math.max(0, far * far * 0.75 - d * d * c * c));
+    }
+    let hit = false;
+    for (let it = 0; it < 5; it++) {
+      p[0] = arm.x + bx - cx * 0.03; p[1] = arm.y + by - cy * 0.03; p[2] = bz - 0.012;
+      if (pull) { const k = pull.at * 3; p[k] += (tx - p[k]) * 0.04; p[k + 1] += (ty - p[k + 1]) * 0.04; p[k + 2] += (tz - p[k + 2]) * 0.04; }
+      const up = seg * 0.8;                      // they all start out pointing up
+      p[3] += (p[0] + cx * seg * 0.6 - p[3]) * 0.4; p[4] += (p[1] + cy * seg * 0.6 - p[4]) * 0.4; p[5] += (p[2] + up - p[5]) * 0.4;
+      for (let i = 1; i < n; i++) for (let c = 0, k = i * 3; c < 3; c++) {
+        const d = ((p[k - 3 + c] + p[k + 3 + c]) / 2 - p[k + c]) * FLOPPY * mix(2.6, 0.8, i / n);
+        p[k + c] += d; if (i > 1) p[k - 3 + c] -= d / 2; p[k + 3 + c] -= d / 2;
+      }
+      for (let i = 1; i < NODES; i++) {
+        const k = i * 3, dx = p[k] - p[k - 3], dy = p[k + 1] - p[k - 2], dz = p[k + 2] - p[k - 1], d = hyp(dx, dy, dz) + 1e-6;
+        const c = (d - seg) / d * (pull ? 0.34 : 0.5), a = i === 1 ? 0 : 1, b = i === 1 ? 2 : 1;
+        p[k - 3] += dx * c * a; p[k - 2] += dy * c * a; p[k - 1] += dz * c * a; p[k] -= dx * c * b; p[k + 1] -= dy * c * b; p[k + 2] -= dz * c * b;
+      }
+      for (let i = 2; i < NODES; i++) {
+        const k = i * 3;
+        if (p[k + 2] < floor[i]) { p[k + 2] = floor[i]; q[k] += (p[k] - q[k]) * 0.12; q[k + 1] += (p[k + 1] - q[k + 1]) * 0.12; if (i > n - 3) hit = true; }
+      }
+    }
+    if (hit && !arm.down && !cluster.rigid && g > 0.3 && !pull) {       // slap!
+      arm.down = true;
+      const power = clamp(falling / 2.2, 0.25, 1);
+      if (cluster.slaps++ < 8) say.slap(power * 0.8);
+      for (let i = 4; i < NODES; i += 2) thump(p[i * 3], p[i * 3 + 1], 0.09, -0.8 * power);
+      ring(p[n * 3], p[n * 3 + 1], 0.35 * power);
+      for (let i = 5; i < NODES; i++) q[i * 3 + 2] = p[i * 3 + 2] - 0.7 * power * (i / n) * dt;
+    }
+  }
+  // they can't pass through each other
+  const arms = cluster.arms;
+  for (let a = 0; a < ARMS; a++) for (let b = 0; b < a; b++) for (let i = 3, P = arms[a].p, Q = arms[b].p; i < NODES; i++) for (let j = 3, k = i * 3; j < NODES; j++) {
+    const m = j * 3, dx = P[k] - Q[m];
+    if (dx > 0.08 || dx < -0.08) continue;
+    const dy = P[k + 1] - Q[m + 1];
+    if (dy > 0.08 || dy < -0.08) continue;
+    const dz = P[k + 2] - Q[m + 2], d = hyp(dx, dy, dz) + 1e-5, gap = (girthAt(arms[a].g, i / n) + girthAt(arms[b].g, j / n)) * 0.95 - d;
+    if (gap <= 0) continue;
+    const c = gap / d * 0.15;
+    P[k] += dx * c; P[k + 1] += dy * c; P[k + 2] += dz * c; Q[m] -= dx * c; Q[m + 1] -= dy * c; Q[m + 2] -= dz * c;
+  }
+}
+
+// ---------------------------------------------------------------- the sheet
+const WAVE = 1.7, WAVE_W = 0.12;
+let breath = 0, lungs = 0;
+function step(dt) {
+  time += dt;
+  const lively = calm.matches ? 0 : 1, v = tube.value;
+  lungs += dt * mix(0.9, 5.2, v * v * 0.6 + v * 0.4);
+  breath = lively * Math.sin(lungs) * mix(0.7, 1, v);
+  moveFingers(dt);
+  for (const r of rings) r.t += dt;
+  rings = rings.filter(r => r.t < 2.2);
+  const old = fronts;
+  for (const w of fronts) {
+    w.t += dt;
+    const R = w.t * 1.5;
+    for (let j = 0, k = 0; j < GH; j++) for (let i = 0; i < GW; i++, k++) {
+      const x = i * CELL - gx - w.x, y = j * CELL - gy - w.y;
+      if (w.field[k] !== w.to && x * x + y * y < R * R) w.field[k] = w.to;
+    }
+  }
+  fronts = old.filter(w => w.t < 4);
+  const swell = mix(4, 15, v) * lively, T = 1.1 / (CELL * CELL), K = mix(260, 170, v), c = 1 / (1 + mix(8.5, 3.0, v) * dt), e = 1 - Math.exp(-dt * 5);
+  // breathing is two slow waves; sin(a + b) = sin a cos b + cos a sin b, with the part that depends on the spot worked out in layout()
+  const s1 = swell * Math.sin(lungs), c1 = swell * Math.cos(lungs), s2 = 0.5 * swell * Math.sin(lungs * 0.7), c2 = 0.5 * swell * Math.cos(lungs * 0.7);
+  const X = ux, Y = uy, Z = uz, VX = vx, VY = vy, VZ = vz, B = swells, W = GW, side = T * 0.6;
+  const live = rings.map(r => ({ x: r.x, y: r.y, power: r.power, R: r.t * WAVE, near: Math.max(0, r.t * WAVE - 2.5 * WAVE_W) ** 2, far: (r.t * WAVE + 2.5 * WAVE_W) ** 2 }));
+  for (let j = 1; j < GH - 1; j++) for (let i = 1, k = j * W + 1; i < W - 1; i++, k++) {
+    const b = k * 4;
+    let fx = 0, fy = 0, fz = s1 * B[b] + c1 * B[b + 1] + s2 * B[b + 2] + c2 * B[b + 3];
+    for (let n = 0; n < live.length; n++) {
+      const r = live[n], dx = i * CELL - gx - r.x, dy = j * CELL - gy - r.y, dd = dx * dx + dy * dy;
+      if (dd > r.far || dd < r.near) continue;
+      const d = Math.sqrt(dd) + 1e-3, z = (d - r.R) / WAVE_W, f = r.power * Math.exp(-z * z - d * 0.8);
+      fz += f * 24; fx += dx / d * f * 17; fy += dy / d * f * 17;
+    }
+    const x = X[k], y = Y[k], z = Z[k];
+    VX[k] = (VX[k] + (fx + side * (X[k - 1] + X[k + 1] + X[k - W] + X[k + W] - 4 * x) - K * x) * dt) * c;
+    VY[k] = (VY[k] + (fy + side * (Y[k - 1] + Y[k + 1] + Y[k - W] + Y[k + W] - 4 * y) - K * y) * dt) * c;
+    VZ[k] = (VZ[k] + (fz + T * (Z[k - 1] + Z[k + 1] + Z[k - W] + Z[k + W] - 4 * z) - K * z) * dt) * c;
+  }
+  const M = mood, N = wake, MT = moodTo, NT = wakeTo;
+  for (let k = 0, n = W * GH; k < n; k++) {
+    X[k] = clamp(X[k] + VX[k] * dt, -0.11, 0.11); Y[k] = clamp(Y[k] + VY[k] * dt, -0.11, 0.11); Z[k] = clamp(Z[k] + VZ[k] * dt, -0.16, 0.14);
+    M[k] += (MT[k] - M[k]) * e; N[k] += (NT[k] - N[k]) * e;
+  }
+  moveDome(dt); moveLump(dt); moveHole(dt); moveEggs(dt); movePore(dt); moveArms(dt);
+}
+
+// ---------------------------------------------------------------- drawing
+// what to give up, step by step, when the machine can't keep up: sharpness, antialiasing samples, shadow size, a coarser skin
+const LEVELS = [
+  { sharp: 1,    msaa: 4, shadow: 2048, coarse: false },
+  { sharp: 0.8,  msaa: 4, shadow: 2048, coarse: false },
+  { sharp: 0.8,  msaa: 0, shadow: 1024, coarse: true },
+  { sharp: 0.62, msaa: 0, shadow: 1024, coarse: true },
+  { sharp: 0.5,  msaa: 0, shadow: 1024, coarse: true },
+];
+let level = 0, softFb = null, softColour, softDepth, shadowSize = 0;
+let prog, skin, skinLow, disc, armMesh, eggMesh, eggBuf, shadowFb, shadowTex, sheetTex, mindTex, peltTex;
+const eggData = new Float32Array(EGGS * 8), eggAt = new Float32Array(EGGS * 4);
+
+function mesh(rows, cols, vert, size) {
+  const verts = [], idx = [];
+  for (let j = 0; j < rows; j++) for (let i = 0; i < cols; i++) {
+    verts.push(...vert(j / (rows - 1), i / (cols - 1)));
+  }
+  // in narrow columns, so the graphics chip still remembers the row above and needn't work it out again
+  for (let c = 1; c < cols; c += 12) for (let j = 1; j < rows; j++) for (let i = c; i < Math.min(c + 12, cols); i++) {
+    const a = (j - 1) * cols + i - 1, b = a + cols; idx.push(a, a + 1, b, a + 1, b + 1, b);
+  }
+  const vao = gl.createVertexArray();
+  gl.bindVertexArray(vao);
+  gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(verts), gl.STATIC_DRAW);
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, gl.createBuffer());
+  gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint32Array(idx), gl.STATIC_DRAW);
+  gl.enableVertexAttribArray(0);
+  gl.vertexAttribPointer(0, size, gl.FLOAT, false, 0, 0);
+  return { vao, n: idx.length };
+}
+function texture(params) {
+  const t = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D, t);
+  for (const [k, v] of Object.entries({ MIN_FILTER: 'LINEAR', MAG_FILTER: 'LINEAR', WRAP_S: 'CLAMP_TO_EDGE', WRAP_T: 'CLAMP_TO_EDGE', ...params }))
+    gl.texParameteri(gl.TEXTURE_2D, gl['TEXTURE_' + k], gl[v]);
+  return t;
+}
+// the fine criss-cross of real skin: a tiling net of cells, stored as slope and height
+function growPelt() {
+  const N = 512, C = 30, px = new Float32Array(C * C), py = new Float32Array(C * C), h = new Float32Array(N * N);
+  const seed = px.map(() => Math.random()), sac = new Float32Array(N * N);
+  for (let i = 0; i < C * C; i++) { px[i] = Math.random(); py[i] = Math.random(); }
+  for (let y = 0; y < N; y++) for (let x = 0; x < N; x++) {
+    const u = x / N * C, v = y / N * C, a = Math.floor(u), b = Math.floor(v);
+    let d1 = 9, d2 = 9, s = 1;
+    for (let j = -1; j <= 1; j++) for (let i = -1; i <= 1; i++) {
+      const k = (a + i + C) % C + (b + j + C) % C * C, p = a + i + px[k] - u, q = b + j + py[k] - v, d = Math.sqrt(p * p + q * q);
+      if (d < d1) { d2 = d1; d1 = d; } else if (d < d2) d2 = d;
+      const big = seed[k] ** 2;
+      if (big > 0.12) s = Math.min(s, d / big);
+    }
+    sac[x + y * N] = s;
+    h[x + y * N] = smooth(-0.05, 0.38, d2 - d1);
+  }
+  const out = new Uint8Array(N * N * 4), at = (x, y) => h[(x + N) % N + (y + N) % N * N];
+  for (let y = 0; y < N; y++) for (let x = 0; x < N; x++) {
+    const k = (x + y * N) * 4;
+    out[k] = 128 + clamp((at(x + 1, y) - at(x - 1, y)) * 250, -127, 127);
+    out[k + 1] = 128 + clamp((at(x, y + 1) - at(x, y - 1)) * 250, -127, 127);
+    out[k + 2] = at(x, y) * 255; out[k + 3] = sac[x + y * N] * 255;
+  }
+  const t = texture({ MIN_FILTER: 'LINEAR_MIPMAP_LINEAR', WRAP_S: 'REPEAT', WRAP_T: 'REPEAT' });
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, N, N, 0, gl.RGBA, gl.UNSIGNED_BYTE, out);
+  gl.generateMipmap(gl.TEXTURE_2D);
+  return t;
+}
+
+function initGL() {
+  const none = HEAD + 'void main() {}';
+  prog = programs({
+    skin: [SKIN_VS, SKIN_FS], skinCast: [SKIN_VS, none], arm: [ARM_VS, ARM_FS], armCast: [ARM_VS, none],
+    egg: [EGG_VS, EGG_FS], eggCast: [EGG_VS, none],
+  });
+  skin = mesh(260, 340, (v, u) => [u * 2 - 1, v * 2 - 1], 2);
+  skinLow = mesh(130, 170, (v, u) => [u * 2 - 1, v * 2 - 1], 2);
+  disc = mesh(110, 289, (v, u) => { const a = u * Math.PI * 2; return [Math.cos(a) * v, Math.sin(a) * v]; }, 2);
+  armMesh = mesh(76, 23, (v, u) => [1 - (1 - v) ** 1.25, u * Math.PI * 2], 2);
+  eggMesh = mesh(33, 57, (v, u) => { const t = v * Math.PI, a = u * Math.PI * 2; return [Math.sin(t) * Math.cos(a), Math.sin(t) * Math.sin(a), Math.cos(t)]; }, 3);
+  eggBuf = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, eggBuf);
+  gl.bufferData(gl.ARRAY_BUFFER, eggData, gl.DYNAMIC_DRAW);
+  for (const [loc, at] of [[1, 0], [2, 16]]) {
+    gl.enableVertexAttribArray(loc); gl.vertexAttribPointer(loc, 4, gl.FLOAT, false, 32, at); gl.vertexAttribDivisor(loc, 1);
+  }
+  gl.bindVertexArray(null);
+  shadowFb = gl.createFramebuffer(); shadowTex = null; shadowSize = 0;
+  softFb = gl.createFramebuffer(); softColour = gl.createRenderbuffer(); softDepth = gl.createRenderbuffer();
+  sheetTex = texture({}); mindTex = texture({}); peltTex = growPelt();
+  gl.enable(gl.DEPTH_TEST);
+}
+
+function sizeCanvas() {
+  const { sharp, msaa, shadow } = LEVELS[level], dpr = Math.min(devicePixelRatio || 1, 2) * sharp;
+  const w = canvas.width = Math.max(1, Math.round(innerWidth * dpr)), h = canvas.height = Math.max(1, Math.round(innerHeight * dpr));
+  if (msaa) {                     // drawn here first, then smoothed on to the canvas
+    gl.bindFramebuffer(gl.FRAMEBUFFER, softFb);
+    for (const [buffer, format, at] of [[softColour, gl.RGBA8, gl.COLOR_ATTACHMENT0], [softDepth, gl.DEPTH_COMPONENT24, gl.DEPTH_ATTACHMENT]]) {
+      gl.bindRenderbuffer(gl.RENDERBUFFER, buffer);
+      gl.renderbufferStorageMultisample(gl.RENDERBUFFER, msaa, format, w, h);
+      gl.framebufferRenderbuffer(gl.FRAMEBUFFER, at, gl.RENDERBUFFER, buffer);
+    }
+  } else for (const [buffer, format] of [[softColour, gl.RGBA8], [softDepth, gl.DEPTH_COMPONENT24]]) {      // give the memory back
+    gl.bindRenderbuffer(gl.RENDERBUFFER, buffer);
+    gl.renderbufferStorage(gl.RENDERBUFFER, format, 1, 1);
+  }
+  if (shadow !== shadowSize) {
+    shadowSize = shadow;
+    gl.activeTexture(gl.TEXTURE0);
+    if (shadowTex) gl.deleteTexture(shadowTex);
+    shadowTex = texture({ COMPARE_MODE: 'COMPARE_REF_TO_TEXTURE', COMPARE_FUNC: 'LEQUAL' });
+    gl.texStorage2D(gl.TEXTURE_2D, 1, gl.DEPTH_COMPONENT24, shadow, shadow);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, shadowFb);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.TEXTURE_2D, shadowTex, 0);
+    gl.drawBuffers([gl.NONE]);
+  }
+}
+function layout() {
+  const asp = innerWidth / innerHeight, wide = asp > 1.05, need = wide ? [1.42, 0.94] : [0.70, 1.06];
+  hy = Math.max(need[1], need[0] / asp); hx = hy * asp;
+  if (wide) {
+    dome.x = -0.99; dome.y = 0.30; cluster.x = 0; cluster.y = 0.24; hole.x = 0.99; hole.y = 0.30;
+    tube.a = -1.12; tube.b = 0.50; tube.y = -0.50; pore.x = 0.99; pore.y = -0.46;
+  } else {
+    dome.x = -0.33; dome.y = 0.70; hole.x = 0.35; hole.y = 0.70; cluster.x = 0; cluster.y = 0.12;
+    pore.x = 0; pore.y = -0.42; tube.a = -0.56; tube.b = 0.56; tube.y = -0.80;
+  }
+  const [ex, ey] = pick(1, 1);
+  yTop = ey - EGG_R * 1.4; yBottom = pick(0, -1)[1] + EGG_R * 1.6;
+  GW = Math.ceil((ex + 0.30) * 2 / CELL) + 1; GH = Math.ceil((ey + 0.30) * 2 / CELL) + 1;
+  gx = (GW - 1) * CELL / 2; gy = (GH - 1) * CELL / 2;
+  [ux, uy, uz, vx, vy, vz, mood, wake, moodTo, wakeTo] = Array.from({ length: 10 }, () => new Float32Array(GW * GH));
+  const m = cluster.rigid ? 1 : 0;
+  mood.fill(m); moodTo.fill(m); wake.fill(dome.on); wakeTo.fill(dome.on);
+  swells = new Float32Array(GW * GH * 4);
+  for (let j = 0, k = 0; j < GH; j++) for (let i = 0; i < GW; i++, k += 4) {
+    const x = i * CELL - gx, y = j * CELL - gy, a = y * 0.6 - x * 0.9, b = y * 2.6 + x * 1.7;
+    swells.set([Math.cos(a), Math.sin(a), Math.cos(b), Math.sin(b)], k);
+  }
+  sheetData = new Float32Array(GW * GH * 4); mindData = new Float32Array(GW * GH * 2);
+  hole.held = pore.held = false; pore.queue = 0;
+  fingers.clear(); rings = []; fronts = []; eggs = [];
+  tube.x = lumpAt(tube.value); tube.v = 0; tube.waves = [];
+  growArms(); sizeCanvas();
+  // put the keyboard controls where the fleshy ones are
+  const box = (id, x, y, w, h) => {
+    const [a, b] = toScreen(x, y, 0.05), kx = innerWidth / 2, W = w / hx * kx, H = h / hx * kx, s = $(id).style;
+    s.left = (a + 1) * kx - W + 'px'; s.top = (1 - b) * innerHeight / 2 - H + 'px'; s.width = 2 * W + 'px'; s.height = 2 * H + 'px';
+  };
+  box('kBlister', dome.x, dome.y, 0.28, 0.25); box('kArms', cluster.x, cluster.y + 0.06, 0.42, 0.36);
+  box('kHole', hole.x, hole.y, 0.22, 0.20); box('kPore', pore.x, pore.y, 0.17, 0.15);
+  box('kLump', (tube.a + tube.b) / 2, tube.y, (tube.b - tube.a) / 2 + 0.05, 0.17);
+}
+
+function use(pr, casting) {
+  const u = pr.u;
+  gl.useProgram(pr.p);
+  gl.uniform1i(u.uShadowPass, casting ? 1 : 0);
+  gl.uniform2f(u.uHalf, hx, hy);
+  gl.uniform2f(u.uShadowHalf, gx, gy);
+  gl.uniform2f(u.uScreen, canvas.width, canvas.height);
+  gl.uniform1i(u.uShadow, 0); gl.uniform1i(u.uSheet, 1); gl.uniform1i(u.uMind, 2); gl.uniform1i(u.uPelt, 3);
+  gl.uniform3f(u.uGrid, gx, gy, CELL);
+  gl.uniform4f(u.uDome, dome.x, dome.y, dome.d, dome.swell);
+  gl.uniform4f(u.uDomeLean, dome.tx, dome.ty, dome.lx, dome.ly);
+  gl.uniform4f(u.uTube, tube.a, tube.b, tube.y, tube.x);
+  gl.uniform4f(u.uTubeV, tube.v, tube.press, 1 + 0.06 * breath, 0);
+  if (u.uWave) gl.uniform2fv(u.uWave, Array.from({ length: WAVES }, (_, i) => {
+    const g = tube.waves[i];
+    return g ? [g.x, g.amp * smooth(0, 0.12, g.t) * smooth(1.8, 0.7, g.t)] : [0, 0];
+  }).flat());
+  gl.uniform4f(u.uHole, hole.x, hole.y, hole.r, hole.twist);
+  gl.uniform4f(u.uPore, pore.x, pore.y, pore.r, 0);
+  gl.uniform4f(u.uRoot, cluster.x, cluster.y, 0, 0);
+  if (u.uEgg) gl.uniform4fv(u.uEgg, eggAt);
+  gl.uniform1f(u.uTime, time % 1000); gl.uniform1f(u.uLit, pore.light);
+}
+function drawAll(kind, casting) {
+  const draw = m => { gl.bindVertexArray(m.vao); gl.drawElements(gl.TRIANGLES, m.n, gl.UNSIGNED_INT, 0); };
+  const arm = prog['arm' + kind];
+  use(arm, casting);
+  for (const a of cluster.arms) {
+    gl.uniform4f(arm.u.uShape, girthAt(a.g, 0), girthAt(a.g, 1), a.t, a.g);
+    gl.uniform3f(arm.u.uSide, -Math.sin(a.phi), Math.cos(a.phi), 0);
+    gl.uniform3fv(arm.u.uNode, eased(a.p)); draw(armMesh);
+  }
+  if (eggs.length) {
+    use(prog['egg' + kind], casting);
+    gl.bindVertexArray(eggMesh.vao);
+    gl.drawElementsInstanced(gl.TRIANGLES, eggMesh.n, gl.UNSIGNED_INT, 0, eggs.length);
+  }
+  const s = prog['skin' + kind], sheet = LEVELS[level].coarse ? skinLow : skin;
+  use(s, casting);
+  if (!casting) { gl.uniform3f(s.u.uPatch, 0, 0, 0); gl.uniform1i(s.u.uCut, 1); draw(sheet); gl.uniform1i(s.u.uCut, 0); }
+  else { gl.uniform3f(s.u.uPatch, 0, 0, 0); draw(sheet); }
+  if (!casting) for (const [h, size] of [[hole, 0.289], [pore, 0.199]]) { gl.uniform3f(s.u.uPatch, h.x, h.y, size); draw(disc); }
+}
+// ease out any kinks in a tentacle, which would pinch the flesh around them
+const spine = new Float32Array(NODES * 3), rough = new Float32Array(NODES * 3);
+function eased(p) {
+  spine.set(p);
+  for (let n = 0; n < 2; n++) {
+    rough.set(spine);
+    for (let k = 3; k < NODES * 3 - 3; k++) spine[k] = (rough[k - 3] + 2 * rough[k] + rough[k + 3]) / 4;
+  }
+  return spine;
+}
+function draw() {
+  eggAt.fill(0); for (let i = 0; i < EGGS; i++) eggAt[i * 4 + 2] = 9;
+  eggs.forEach((b, i) => { eggAt.set([b.x, b.y, b.z, EGG_R], i * 4); eggData.set([b.x, b.y, b.z, EGG_R, b.sq, 0, b.seed, 0], i * 8); });
+  for (let k = 0; k < GW * GH; k++) {
+    sheetData[k * 4] = ux[k]; sheetData[k * 4 + 1] = uy[k]; sheetData[k * 4 + 2] = uz[k];
+    mindData[k * 2] = mood[k]; mindData[k * 2 + 1] = wake[k];
+  }
+  gl.bindBuffer(gl.ARRAY_BUFFER, eggBuf);
+  gl.bufferSubData(gl.ARRAY_BUFFER, 0, eggData);
+  gl.activeTexture(gl.TEXTURE3); gl.bindTexture(gl.TEXTURE_2D, peltTex);
+  gl.activeTexture(gl.TEXTURE2); gl.bindTexture(gl.TEXTURE_2D, mindTex);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RG16F, GW, GH, 0, gl.RG, gl.FLOAT, mindData);
+  gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, sheetTex);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA16F, GW, GH, 0, gl.RGBA, gl.FLOAT, sheetData);
+  gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, null);
+
+  gl.bindFramebuffer(gl.FRAMEBUFFER, shadowFb);
+  gl.viewport(0, 0, shadowSize, shadowSize);
+  gl.clear(gl.DEPTH_BUFFER_BIT);
+  drawAll('Cast', true);
+
+  const soft = LEVELS[level].msaa > 0, w = canvas.width, h = canvas.height;
+  gl.bindFramebuffer(gl.FRAMEBUFFER, soft ? softFb : null);
+  gl.viewport(0, 0, canvas.width, canvas.height);
+  gl.clearColor(0.09, 0.24, 0.23, 1);
+  gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+  gl.bindTexture(gl.TEXTURE_2D, shadowTex);
+  drawAll('', false);
+  if (soft) {
+    gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, null);
+    gl.blitFramebuffer(0, 0, w, h, 0, 0, w, h, gl.COLOR_BUFFER_BIT, gl.NEAREST);
+    gl.invalidateFramebuffer(gl.READ_FRAMEBUFFER, [gl.COLOR_ATTACHMENT0, gl.DEPTH_ATTACHMENT]);    // no need to keep these
+  }
+}
+
+// ---------------------------------------------------------------- keyboard and buttons
+$('kBlister').onclick = () => { wakeAudio(); pressDome(0, 0); };
+$('kArms').onclick = () => { wakeAudio(); rouse(); };
+$('kHole').onclick = () => { wakeAudio(); clench(); setTimeout(unclench, 260); };
+$('kPore').onclick = () => { wakeAudio(); pinch(); setTimeout(unpinch, 180); };
+$('kLump').oninput = e => { wakeAudio(); tube.value = e.target.value / 100; };
+$('kLump').onchange = settleLump;
+$('mute').onclick = () => {
+  wakeAudio();
+  muted = !muted;
+  if (ac) bus.gain.setTargetAtTime(muted ? 0 : 0.55, ac.currentTime, 0.02);
+  $('mute').textContent = muted ? 'Unmute' : 'Mute';
+};
+
+// ---------------------------------------------------------------- main loop
+let last = 0, slow = 0, frames = -20, before = 0, settled = false;     // the first few frames are always rough
+function frame(now) {
+  requestAnimationFrame(frame);
+  if (gl.isContextLost()) return;
+  const gap = (now - last) / 1000; last = now;
+  if (gap <= 0) return;
+  // a fixed small step, so the tentacles feel the same on every screen; give up after a long stall
+  owed = Math.min(owed + gap, 0.06);
+  while (owed >= STEP) { step(STEP); owed -= STEP; }
+  if (gap < 0.25 && !settled && ++frames > 0) { slow += gap; if (frames >= 60 || slow > 1.2) judge(slow / frames); }
+  draw();                         // after judge(), which wipes the canvas when it changes the size
+}
+// if the machine can't keep up, trade looks for smoothness. Screens only show whole refreshes, so one step down may change
+// nothing you can measure: go on to the bottom before deciding that drawing isn't what is slow
+function judge(pace) {
+  slow = 0; frames = -5;
+  if (pace <= 1 / 38) return;
+  before ||= pace;
+  if (level < LEVELS.length - 1) level = Math.min(LEVELS.length - 1, level + (pace > 1 / 20 ? 2 : 1));
+  else { settled = true; if (pace <= before * 0.93) return; level = 0; }
+  sizeCanvas();
+}
+const STEP = 1 / 180;
+let owed = 0;
+
+if (!gl) {
+  hint.textContent = 'This page needs WebGL 2, which this browser does not have switched on.';
+} else {
+  initGL();
+  layout();
+  let timer;
+  addEventListener('resize', () => { clearTimeout(timer); timer = setTimeout(layout, 150); });
+  canvas.addEventListener('webglcontextlost', e => e.preventDefault());
+  canvas.addEventListener('webglcontextrestored', () => { initGL(); layout(); });
+  requestAnimationFrame(t => { last = t; requestAnimationFrame(frame); });
+}
+</script>
+</body>
+</html>
