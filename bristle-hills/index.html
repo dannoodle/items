@@ -671,7 +671,9 @@ function drawSolids(bristle, sphere, casting) {
   use(bristle, casting);
   const { vao, n } = bristles[LEVELS[level][casting ? 'cast' : 'mesh']];
   gl.bindVertexArray(vao);
+  gl.enable(gl.CULL_FACE);               // never shade the far side of a bristle
   gl.drawElementsInstanced(gl.TRIANGLES, n, gl.UNSIGNED_SHORT, 0, count);
+  gl.disable(gl.CULL_FACE);
   use(sphere, casting);
   gl.bindVertexArray(ballVao);
   gl.drawElements(gl.TRIANGLES, ballN, gl.UNSIGNED_SHORT, 0);
