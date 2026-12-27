@@ -1,0 +1,943 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Eyestalks</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #07060f; }
+  canvas {
+    position: fixed; inset: 0; width: 100%; height: 100%; display: block;
+    cursor: none; touch-action: none; user-select: none; -webkit-user-select: none;
+  }
+  #hint {
+    position: fixed; left: 16px; right: 16px; bottom: max(24px, env(safe-area-inset-bottom));
+    margin: 0; text-align: center; pointer-events: none;
+    font: 15px/1.5 ui-rounded, "Avenir Next", system-ui, sans-serif;
+    color: #ffe9d8; text-shadow: 0 0 4px #07060f, 0 1px 12px #07060f, 0 0 24px #07060f;
+    transition: opacity 1.6s;
+  }
+  #hint.gone { opacity: 0; }
+</style>
+</head>
+<body>
+<canvas id="c" aria-label="A bed of eyestalks seen from above. The eyes follow you, and the stalks shrink away when touched"></canvas>
+<p id="hint">They are watching you. Touch one and it hides. Click to startle them. Hold to scare off more.</p>
+
+<script>
+'use strict';
+// ---------------------------------------------------------------- tunables
+const SPACING    = 0.075;  // distance between stalks (the view is roughly 3.2 x 2 units)
+const SWELL      = 0.25;   // idle sway, radians
+const TOUCH_R    = 0.35;   // stalks this close to the cursor retract
+const HOLD_R     = 0.55;   // the same, once the cursor has been held down for a while
+const SHY_R      = 0.34;   // stalks this close lean away
+const SHRINK     = 0.90;   // how much of its length a hiding stalk pulls in
+const FLOW_GAIN  = 0.9;    // how strongly moving water bends a stalk
+const FLOW_DECAY = 0.75;   // how quickly the water calms, per second
+const FISH_AFTER = 5;      // seconds of stillness before something unseen swims by
+const MAX_BEND   = 2.35;   // radians at the tip
+
+const canvas = document.getElementById('c');
+const hint = document.getElementById('hint');
+const gl = canvas.getContext('webgl2', { alpha: false, antialias: false, powerPreference: 'high-performance' });
+const calm = matchMedia('(prefers-reduced-motion: reduce)');
+
+const clamp = (x, a, b) => x < a ? a : x > b ? b : x;
+const smooth = (a, b, x) => { x = clamp((x - a) / (b - a), 0, 1); return x * x * (3 - 2 * x); };
+
+function rng(seed) {
+  return () => {
+    seed = seed + 0x6D2B79F5 | 0;
+    let t = Math.imul(seed ^ seed >>> 15, 1 | seed);
+    t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
+    return ((t ^ t >>> 14) >>> 0) / 4294967296;
+  };
+}
+
+// ---------------------------------------------------------------- shaders
+const HEAD = `#version 300 es
+precision highp float;
+precision highp sampler2DShadow;
+const vec3 L = vec3(-0.408, 0.500, 0.764);   // towards the light
+const float ZMAX = 0.5;
+`;
+
+const STALK_VS = HEAD + `
+layout(location=0) in vec3 aRing;    // position along the spine, cap angle, 1 = cap
+layout(location=1) in float aAng;
+layout(location=2) in vec4 iRoot;    // x, y, height, radius
+layout(location=3) in vec2 iTint;    // colour patch, per-stalk random
+layout(location=4) in vec4 iBend;    // mid xy, tip xy
+layout(location=5) in vec4 iState;   // glow, hiding, lid opening, pupil size
+layout(location=6) in vec2 iGaze;    // where the eye looks, xy of a unit vector
+uniform vec2 uHalf, uShadowHalf;
+uniform float uPersp;
+uniform bool uShadowPass;
+out vec3 vP, vN;
+out float vS, vCap;
+out vec2 vTint;
+flat out vec4 vState;
+flat out vec3 vGaze, vFront, vUp;       // the eye's own frame: gaze, and how the lids sit
+
+vec3 dir(float s) {
+  vec2 a = mix(iBend.xy, iBend.zw, s) * s * (1.6 - 0.6 * s);
+  float m = length(a);
+  if (m < 1e-4) return vec3(0, 0, 1);
+  float k = min(m, ${MAX_BEND.toFixed(2)});
+  return vec3(a / m * sin(k), cos(k));
+}
+void main() {
+  float s = aRing.x, len = iRoot.z * (1.0 - ${SHRINK.toFixed(2)} * iState.y);
+  vec3 p = vec3(iRoot.xy, 0);
+  const int N = 9;                      // walk up the spine, so length is preserved
+  float ds = s / float(N);
+  for (int i = 0; i < N; i++) p += dir((float(i) + 0.5) * ds) * ds * len;
+  vec3 T = dir(s);
+  float q = 1.0 / (1.0 + T.z);          // twist-free frame
+  vec3 X = vec3(1.0 - T.x*T.x*q, -T.x*T.y*q, -T.x);
+  vec3 Y = vec3(-T.x*T.y*q, 1.0 - T.y*T.y*q, -T.y);
+  vec3 R = X * cos(aAng) + Y * sin(aAng);
+  float r = iRoot.w;
+  if (aRing.z > 0.5) {
+    float c = cos(aRing.y), n = sin(aRing.y);
+    vN = R * c + T * n;
+    p += T * r * 0.85 + vN * r;           // the eyeball sits in the end of the stalk
+  } else {
+    vN = R;
+    // narrow neck, broad foot; a stalk that pulls in gets fatter
+    p += R * r * (mix(0.74, 0.40, smoothstep(0.0, 0.75, s)) + 0.22 * iState.y * (1.0 - s));
+  }
+  p.z = max(p.z, 0.0);
+  vP = p; vS = s; vCap = aRing.z; vTint = iTint; vState = iState;
+  vGaze = vec3(iGaze, sqrt(max(0.0, 1.0 - dot(iGaze, iGaze))));
+  vFront = normalize(vec3(0, 0, 0.6) + vGaze * 0.7 + T * 0.35);
+  float tilt = (fract(iTint.y * 7.31) - 0.5) * 0.9;
+  vec3 up = vec3(sin(tilt), cos(tilt), 0);
+  vUp = normalize(up - vFront * dot(up, vFront));
+  float d = p.z / ZMAX;
+  if (uShadowPass) {
+    gl_Position = vec4((p.xy - L.xy / L.z * p.z) / uShadowHalf, 1.0 - 2.0 * d, 1);
+  } else {
+    float w = 1.0 - p.z * uPersp;
+    gl_Position = vec4(p.xy / uHalf, (0.9 - 1.8 * d) * w, w);
+  }
+}`;
+
+const SHADE = `
+uniform sampler2DShadow uShadow;
+uniform vec2 uShadowHalf;
+uniform float uTime;
+uniform vec3 uLamp;                     // cursor xy, strength
+out vec4 o;
+float shadow(vec3 p) {
+  vec2 uv = (p.xy - L.xy / L.z * p.z) / uShadowHalf * 0.5 + 0.5;
+  float ref = 1.0 - p.z / ZMAX - 0.035, sum = 0.0;
+  vec2 e = 0.0045 / uShadowHalf;
+  for (int i = 0; i < 4; i++)
+    sum += texture(uShadow, vec3(uv + e * vec2(float(i & 1) * 2.0 - 1.0, float(i >> 1) * 2.0 - 1.0), ref));
+  return sum * 0.25;
+}
+float caustic(vec2 p) {
+  p *= 5.0; float t = uTime * 0.5, c = 0.0;
+  for (int i = 0; i < 3; i++) {
+    p += vec2(sin(p.y * 1.3 + t), cos(p.x * 1.2 - t * 0.8)) * 0.7;
+    c += abs(sin(p.x + p.y * 0.4 + float(i)));
+    p = mat2(0.8, 0.6, -0.6, 0.8) * p * 1.25;
+  }
+  return pow(1.0 - c / 3.0, 3.0) * 3.0;
+}
+float lamp(vec3 p) { vec2 d = p.xy - uLamp.xy; return uLamp.z * exp(-dot(d, d) * 11.0); }
+vec3 finish(vec3 c) { return pow(1.0 - exp(-c * 1.5), vec3(1.0 / 2.2)); }
+`;
+
+const STALK_FS = HEAD + `
+in vec3 vP, vN;
+in float vS, vCap;
+in vec2 vTint;
+flat in vec4 vState;
+flat in vec3 vGaze, vFront, vUp;
+` + SHADE + `
+void main() {
+  vec3 n = normalize(vN);
+  float glow = vState.x, hide = vState.y;
+  float sh = shadow(vP);
+  float dl = dot(n, L);
+  float wrap = max(dl * 0.65 + 0.35, 0.0);          // soft, fleshy falloff
+  float deep = smoothstep(-0.04, 0.20, vP.z);       // light is lost down among the stalks
+  float up = clamp(n.z, 0.0, 1.0);
+  float lit = lamp(vP);
+  vec3 h = normalize(L + vec3(0, 0, 1));
+
+  // flesh: the stalk, and the lids around the eye
+  vec3 body = mix(vec3(0.24, 0.036, 0.150), vec3(0.016, 0.150, 0.170), vTint.x);
+  vec3 warm = mix(vec3(0.80, 0.13, 0.13), vec3(0.10, 0.52, 0.50), vTint.x);
+  body *= 0.75 + 0.5 * vTint.y;
+  vec3 base = mix(body * (0.6 + 0.6 * vS), warm, 0.10 * vS + 0.25 * vCap);
+  base *= 1.0 - (1.0 - vCap) * (0.10 + 0.30 * hide) * (0.5 + 0.5 * sin(vS * 60.0));   // wrinkles
+
+  // the opening between the lids, measured as an angle around the eye's corners
+  float a = dot(n, vFront), b = dot(n, vUp), el = atan(b, a);
+  float open = vState.z * 1.12 - 0.05;
+  float edge = min(open - el, open * 0.88 + el) * length(vec2(a, b));
+  float aa = clamp(fwidth(edge), 0.004, 0.10);
+  float eye = vCap > 0.5 ? smoothstep(-aa, aa, edge) : 0.0;
+  if (vCap > 0.5) {
+    float rim = smoothstep(-0.20, -0.05, edge);
+    base = mix(base, warm * 0.85, rim * 0.55);
+    base *= 1.0 - 0.75 * smoothstep(-0.055, 0.0, edge);
+    base *= 1.0 - 0.35 * exp(-pow((edge + 0.30) / 0.05, 2.0));    // crease
+  }
+  float light = wrap * mix(0.28, 1.0, sh) * (0.85 + 0.55 * caustic(vP.xy) * sh);
+  vec3 c = base * light * vec3(1.0, 0.98, 0.94) * 1.3;
+  c += base * vec3(0.16, 0.26, 0.36);               // blue water ambient
+  c += body * pow(1.0 - up, 2.5) * 0.35 * vS;       // light through the edges
+  c += vec3(0.9, 0.95, 1.0) * pow(max(dot(n, h), 0.0), 40.0) * 0.16 * sh;
+  c += base * vec3(1.0, 0.85, 0.7) * lit * (0.45 + 0.55 * up);
+  c *= mix(1.0, 0.35 + 0.75 * clamp(dl, 0.0, 1.0), vCap);
+
+  float shine = 0.0;
+  if (eye > 0.0) {
+    float ang = acos(clamp(dot(n, vGaze), -1.0, 1.0));
+    vec3 A = normalize(cross(vUp, vGaze)), B = cross(vGaze, A);
+    float th = atan(dot(n, B), dot(n, A)), seed = vTint.y * 40.0;
+    const float IRIS = 0.72;
+    float w = max(fwidth(ang), 0.004), pupil = IRIS * vState.w;
+
+    // white of the eye, pinker and veined away from the iris
+    float far = smoothstep(IRIS, 1.5, ang);
+    float vein = abs(sin(th * 5.0 + seed + 1.1 * sin(ang * 7.0 + seed) + 0.5 * sin(ang * 17.0 + th * 3.0)));
+    vec3 white = mix(vec3(0.80, 0.75, 0.68), vec3(0.72, 0.36, 0.32), far * 0.7);
+    white = mix(white, vec3(0.60, 0.07, 0.07), (1.0 - smoothstep(0.0, 0.16, vein)) * smoothstep(0.75, 1.2, ang) * 0.6);
+
+    // iris: gold, sea green or violet, with radial fibres
+    float pick = fract(vTint.y * 13.7);
+    vec3 hue = pick < 0.5 ? vec3(1.00, 0.42, 0.04) : pick < 0.82 ? vec3(0.08, 0.72, 0.50) : vec3(0.52, 0.24, 0.95);
+    float q = clamp((ang - pupil) / (IRIS - pupil), 0.0, 1.0);
+    float fibre = 0.5 + 0.28 * sin(th * 19.0 + seed + 2.0 * q) + 0.22 * sin(th * 31.0 - seed * 1.7 - 3.0 * q);
+    vec3 iris = hue * (0.42 + 0.75 * fibre) * mix(1.25, 0.55, q);
+    iris += vec3(1.0, 0.75, 0.3) * 0.35 * exp(-q * q * 18.0);
+    iris *= 1.0 - 0.8 * smoothstep(0.78, 1.0, q);   // dark ring at the edge
+    float inIris = 1.0 - smoothstep(IRIS - w, IRIS + w, ang);
+    float inPupil = 1.0 - smoothstep(pupil - w, pupil + w, ang);
+    vec3 e = mix(white, iris, inIris);
+    e = mix(e, vec3(0.004, 0.003, 0.008), inPupil);
+
+    float el2 = (0.35 + 0.65 * wrap) * mix(0.45, 1.0, sh);
+    vec3 ec = e * (el2 + vec3(0.12, 0.17, 0.22) + lit * vec3(0.55, 0.45, 0.35));
+    ec *= mix(0.30, 1.0, smoothstep(0.0, 0.26, edge));             // shade under the lids
+    float ig = glow * inIris * (1.0 - inPupil);
+    ec += iris * ig * 0.9;
+    // wet highlights: the light above, and the cursor itself
+    ec += vec3(0.95, 0.98, 1.0) * smoothstep(0.978, 0.990, dot(n, h)) * 1.6 * mix(0.35, 1.0, sh);
+    vec3 toCur = normalize(vec3(uLamp.xy - vP.xy, 0.25));
+    ec += vec3(1.0, 0.82, 0.6) * pow(max(dot(n, normalize(toCur + vec3(0, 0, 1))), 0.0), 160.0) * 0.7 * uLamp.z;
+    c = mix(c, ec, eye);
+    shine = eye * ig * 0.55;
+  }
+  c *= mix(0.12, 1.0, deep);
+  o = vec4(finish(c), clamp(shine, 0.0, 1.0));
+}`;
+
+const QUAD_VS = HEAD + `
+out vec2 vUv;
+void main() {
+  vUv = vec2(gl_VertexID & 1, gl_VertexID >> 1) * 2.0;
+  gl_Position = vec4(vUv * 2.0 - 1.0, 0.99, 1);
+}`;
+
+const FLOOR_FS = HEAD + `
+in vec2 vUv; uniform vec2 uHalf;
+` + SHADE + `
+void main() {
+  vec3 p = vec3((vUv * 2.0 - 1.0) * uHalf, 0);
+  vec3 c = vec3(0.012, 0.013, 0.030) * (0.35 + 0.65 * shadow(p));
+  c += vec3(0.05, 0.03, 0.03) * lamp(p) * 0.4;
+  o = vec4(finish(c), 0);
+}`;
+
+const BRIGHT_FS = HEAD + `
+in vec2 vUv; uniform sampler2D uTex; uniform vec2 uStep; out vec4 o;
+void main() {
+  vec3 c = vec3(0);
+  for (int i = 0; i < 4; i++) {
+    vec4 t = texture(uTex, vUv + uStep * vec2(float(i & 1) * 2.0 - 1.0, float(i >> 1) * 2.0 - 1.0));
+    c += t.rgb * t.a;
+  }
+  o = vec4(c * 0.25, 1);
+}`;
+
+const BLUR_FS = HEAD + `
+in vec2 vUv; uniform sampler2D uTex; uniform vec2 uStep; out vec4 o;
+void main() {
+  vec3 c = texture(uTex, vUv).rgb * 0.227;
+  c += (texture(uTex, vUv + uStep * 1.385).rgb + texture(uTex, vUv - uStep * 1.385).rgb) * 0.316;
+  c += (texture(uTex, vUv + uStep * 3.231).rgb + texture(uTex, vUv - uStep * 3.231).rgb) * 0.0705;
+  o = vec4(c, 1);
+}`;
+
+const FINAL_FS = HEAD + `
+in vec2 vUv; uniform sampler2D uTex, uBloom; uniform float uTime; out vec4 o;
+void main() {
+  vec3 c = texture(uTex, vUv).rgb, b = min(texture(uBloom, vUv).rgb * 1.25, 1.0);
+  c = 1.0 - (1.0 - c) * (1.0 - b);
+  vec2 q = vUv - 0.5;
+  c *= 1.0 - smoothstep(0.12, 0.62, dot(q, q) * 1.35) * 0.85;
+  c += (fract(sin(dot(gl_FragCoord.xy + fract(uTime) * 61.0, vec2(12.9898, 78.233))) * 43758.5453) - 0.5) * 0.018;
+  o = vec4(c, 1);
+}`;
+
+function program(vs, fs) {
+  const p = gl.createProgram();
+  for (const [type, src] of [[gl.VERTEX_SHADER, vs], [gl.FRAGMENT_SHADER, fs]]) {
+    const s = gl.createShader(type);
+    gl.shaderSource(s, src); gl.compileShader(s);
+    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
+    gl.attachShader(p, s);
+  }
+  gl.linkProgram(p);
+  if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p));
+  const u = {};
+  for (let i = gl.getProgramParameter(p, gl.ACTIVE_UNIFORMS); i--;) {
+    const n = gl.getActiveUniform(p, i).name;
+    u[n] = gl.getUniformLocation(p, n);
+  }
+  return { p, u };
+}
+
+// ---------------------------------------------------------------- world
+let hx = 1.6, hy = 1;            // half extents of the view at the seabed
+let count = 0;
+let stat, dyn, vel, rate;        // per-stalk arrays
+let mind, eyes, shove, pairs;    // moods, eyeball centres, jostling, neighbours
+const DYN = 10;                  // bend x4, glow, hiding, lids, pupil, gaze x2
+const MIND = 9;                  // fear, wait, courage, blink clock, idle look x2, idle clock, quickness, peek time
+
+// Poisson-disc scatter: irregular, but never clumped or gappy
+function scatter(X, Y, d, rand) {
+  const c = d / Math.SQRT2, W = Math.ceil(2 * X / c), H = Math.ceil(2 * Y / c);
+  const grid = new Int32Array(W * H).fill(-1), pts = [], live = [];
+  const add = (x, y) => {
+    grid[Math.floor((x + X) / c) + Math.floor((y + Y) / c) * W] = pts.length;
+    live.push(pts.length); pts.push([x, y]);
+  };
+  add(0, 0);
+  while (live.length) {
+    const k = Math.floor(rand() * live.length), [px, py] = pts[live[k]];
+    let placed = false;
+    for (let n = 0; n < 24 && !placed; n++) {
+      const a = rand() * 6.2832, r = d * (1 + rand() * 0.6);
+      const x = px + Math.cos(a) * r, y = py + Math.sin(a) * r;
+      if (x <= -X || x >= X || y <= -Y || y >= Y) continue;
+      const i = Math.floor((x + X) / c), j = Math.floor((y + Y) / c);
+      let ok = true;
+      for (let v = Math.max(0, j - 2); ok && v <= Math.min(H - 1, j + 2); v++)
+        for (let u = Math.max(0, i - 2); u <= Math.min(W - 1, i + 2); u++) {
+          const q = grid[u + v * W];
+          if (q >= 0 && (pts[q][0] - x) ** 2 + (pts[q][1] - y) ** 2 < d * d) { ok = false; break; }
+        }
+      if (ok) { add(x, y); placed = true; }
+    }
+    if (!placed) { live[k] = live[live.length - 1]; live.pop(); }
+  }
+  return pts;
+}
+
+function plant() {
+  const rand = rng(1225);
+  const pts = scatter(hx + 0.16, hy + 0.16, SPACING, rand);
+  count = pts.length;
+  stat = new Float32Array(count * 6);
+  dyn = new Float32Array(count * DYN);
+  mind = new Float32Array(count * MIND);
+  eyes = new Float32Array(count * 4);
+  shove = new Float32Array(count * 2);
+  vel = new Float32Array(count * 4);
+  rate = new Float32Array(count * 3);       // stiffness, resting lean x, y
+  pts.forEach(([x, y], i) => {
+    const mound = 0.5 + 0.25 * Math.sin(x * 3.1 + 1.3 * Math.sin(y * 2.3)) + 0.25 * Math.sin(y * 3.7 - x * 1.4 + 2);
+    const patch = 0.5 + 0.5 * Math.sin(x * 1.9 + 1.7 * Math.sin(y * 1.6 + 0.6) + 0.9);
+    const h = 0.17 + 0.08 * mound + 0.07 * rand();
+    const a = rand() * 6.2832, lean = 0.05 + 0.17 * rand();
+    stat.set([x, y, h, 0.0290 + 0.0130 * Math.pow(rand(), 1.4), clamp(smooth(0.3, 0.7, patch) + (rand() - 0.5) * 0.25, 0, 1), rand()], i * 6);
+    rate.set([Math.pow(0.24 / h, 1.5) * (0.85 + 0.3 * rand()), Math.cos(a) * lean, Math.sin(a) * lean], i * 3);
+    const d = i * DYN;
+    dyn[d] = dyn[d + 2] = Math.cos(a) * lean;
+    dyn[d + 1] = dyn[d + 3] = Math.sin(a) * lean;
+    dyn[d + 6] = 1; dyn[d + 7] = 0.45;
+    mind.set([0, 0, 0.6 + 0.8 * rand(), 1 + 6 * rand(), 0, 0, rand() * 2, 9 + 12 * rand(), 0.5 + 0.9 * rand()], i * MIND);
+  });
+  const near = [];
+  for (let i = 0; i < count; i++) for (let j = i + 1; j < count; j++)
+    if (Math.hypot(pts[i][0] - pts[j][0], pts[i][1] - pts[j][1]) < 0.23) near.push(i, j);
+  pairs = new Uint16Array(near);
+}
+
+// ---------------------------------------------------------------- water
+// A small incompressible fluid grid. The cursor and the unseen swimmer stir it; it bends the stalks.
+const CELL = 0.036;
+let NX, NY, OX, OY, U, V, U0, V0, P, D, still = true;   // still = nothing has stirred it yet
+
+function fillWater() {
+  OX = hx + 0.25; OY = hy + 0.25;
+  NX = Math.ceil(2 * OX / CELL); NY = Math.ceil(2 * OY / CELL);
+  [U, V, U0, V0, P, D] = Array.from({ length: 6 }, () => new Float32Array(NX * NY));
+  still = true;
+}
+function sample(A, gx, gy) {
+  gx = clamp(gx, 0, NX - 1.001); gy = clamp(gy, 0, NY - 1.001);
+  const i = gx | 0, j = gy | 0, fx = gx - i, fy = gy - j, k = i + j * NX;
+  return (A[k] * (1 - fx) + A[k + 1] * fx) * (1 - fy) + (A[k + NX] * (1 - fx) + A[k + NX + 1] * fx) * fy;
+}
+// Drag the water along a segment towards velocity (vx, vy)
+function stir(x0, y0, x1, y1, vx, vy, r, amount) {
+  still = false;
+  const R = r * 2.4, dx = x1 - x0, dy = y1 - y0, len2 = dx * dx + dy * dy || 1e-9;
+  const i0 = Math.max(1, Math.floor((Math.min(x0, x1) - R + OX) / CELL)), i1 = Math.min(NX - 2, Math.ceil((Math.max(x0, x1) + R + OX) / CELL));
+  const j0 = Math.max(1, Math.floor((Math.min(y0, y1) - R + OY) / CELL)), j1 = Math.min(NY - 2, Math.ceil((Math.max(y0, y1) + R + OY) / CELL));
+  for (let j = j0; j <= j1; j++) for (let i = i0; i <= i1; i++) {
+    const x = i * CELL - OX, y = j * CELL - OY;
+    const t = clamp(((x - x0) * dx + (y - y0) * dy) / len2, 0, 1);
+    const ex = x - x0 - dx * t, ey = y - y0 - dy * t;
+    const w = Math.exp(-(ex * ex + ey * ey) / (r * r)) * amount, k = i + j * NX;
+    U[k] += (vx - U[k]) * w; V[k] += (vy - V[k]) * w;
+  }
+}
+function flow(dt) {
+  if (still) return;
+  // vorticity confinement keeps small eddies alive
+  for (let j = 1; j < NY - 1; j++) for (let i = 1; i < NX - 1; i++) {
+    const k = i + j * NX;
+    D[k] = (V[k + 1] - V[k - 1] - U[k + NX] + U[k - NX]) * 0.5;
+  }
+  for (let j = 2; j < NY - 2; j++) for (let i = 2; i < NX - 2; i++) {
+    const k = i + j * NX;
+    const gx = Math.abs(D[k + 1]) - Math.abs(D[k - 1]), gy = Math.abs(D[k + NX]) - Math.abs(D[k - NX]);
+    const m = 5 * dt * D[k] / (Math.sqrt(gx * gx + gy * gy) + 1e-4);
+    U[k] += gy * m; V[k] -= gx * m;
+  }
+  // make it divergence-free, so pushes turn into swirls
+  for (let j = 1; j < NY - 1; j++) for (let i = 1; i < NX - 1; i++) {
+    const k = i + j * NX;
+    D[k] = (U[k + 1] - U[k - 1] + V[k + NX] - V[k - NX]) * 0.5;
+  }
+  // (over-relaxed: each pass overshoots, so it settles in fewer of them)
+  for (let n = LEVELS[level].water; n--;)
+    for (let j = 1; j < NY - 1; j++) for (let i = 1; i < NX - 1; i++) {
+      const k = i + j * NX;
+      P[k] += ((P[k - 1] + P[k + 1] + P[k - NX] + P[k + NX] - D[k]) * 0.25 - P[k]) * 1.6;
+    }
+  for (let j = 1; j < NY - 1; j++) for (let i = 1; i < NX - 1; i++) {
+    const k = i + j * NX;
+    U[k] -= (P[k + 1] - P[k - 1]) * 0.5; V[k] -= (P[k + NX] - P[k - NX]) * 0.5;
+  }
+  // carry the water along with itself
+  const s = dt / CELL, keep = Math.exp(-FLOW_DECAY * dt);
+  for (let j = 1; j < NY - 1; j++) for (let i = 1; i < NX - 1; i++) {
+    const k = i + j * NX, gx = i - U[k] * s, gy = j - V[k] * s;
+    U0[k] = sample(U, gx, gy) * keep; V0[k] = sample(V, gx, gy) * keep;
+  }
+  [U, U0] = [U0, U]; [V, V0] = [V0, V];
+}
+
+// ---------------------------------------------------------------- pointer
+const ptr = { on: false, x: 0, y: 0, px: 0, py: 0, vx: 0, vy: 0, presence: 0, down: false, since: 0, grip: 0, lastSeen: 0 };
+let rings = [], time = 0, touched = false;
+
+function place(e) {
+  // the cursor floats at about mid-stalk height
+  const k = 1 - 0.14 * PERSP;
+  ptr.x = (e.clientX / innerWidth * 2 - 1) * hx * k;
+  ptr.y = (1 - e.clientY / innerHeight * 2) * hy * k;
+  if (!ptr.on) { ptr.px = ptr.x; ptr.py = ptr.y; ptr.vx = ptr.vy = 0; ptr.on = true; }
+  ptr.lastSeen = time;
+}
+function used() {
+  if (!touched) { touched = true; setTimeout(() => hint.classList.add('gone'), 5000); }
+}
+canvas.addEventListener('pointermove', e => { if (e.isPrimary) { place(e); used(); } });
+canvas.addEventListener('pointerdown', e => {
+  if (!e.isPrimary) return;
+  place(e); used();
+  ptr.down = true; ptr.since = time;
+  try { canvas.setPointerCapture(e.pointerId); } catch {}
+});
+function release(e, cancelled) {
+  if (!e.isPrimary) return;
+  if (ptr.down && !cancelled) {
+    // a tap sends a full wave of alarm; letting go of a long press sends a gentler one
+    const held = time - ptr.since > HOLD;
+    rings.push({ x: ptr.x, y: ptr.y, t: 0, power: held ? 0.5 * ptr.grip : 1 });
+    if (rings.length > 6) rings.shift();
+  }
+  ptr.down = false; ptr.lastSeen = time;
+  if (e.pointerType !== 'mouse' || cancelled) ptr.on = false;
+}
+canvas.addEventListener('pointerup', e => release(e, false));
+canvas.addEventListener('pointercancel', e => release(e, true));
+canvas.addEventListener('pointerleave', () => { if (!ptr.down) ptr.on = false; });
+canvas.addEventListener('contextmenu', e => e.preventDefault());
+
+const HOLD = 0.22;
+
+// ---------------------------------------------------------------- the unseen swimmer
+const fish = { on: false, x: 0, y: 0, dir: 0, speed: 0, wob: 0, tx: 0, ty: 0, legs: 0, rest: 0 };
+function swim(dt) {
+  const alone = time - ptr.lastSeen > FISH_AFTER && !ptr.down;
+  if (!fish.on) {
+    fish.rest -= dt;
+    if (!alone || fish.rest > 0 || calm.matches) return;
+    const side = Math.random() < 0.5 ? -1 : 1;
+    fish.on = true; fish.x = side * (hx + 0.2); fish.y = (Math.random() - 0.5) * hy;
+    fish.dir = side < 0 ? 0 : Math.PI; fish.speed = 0.4; fish.legs = 5;
+    fish.tx = 0; fish.ty = (Math.random() - 0.5) * hy;
+  }
+  const fleeing = !alone || fish.legs <= 0;
+  if (fleeing) {                                 // startled, or finished: head for the edge
+    const s = fish.x < 0 ? -1 : 1;
+    fish.tx = s * (hx + 1); fish.ty = fish.y * 1.2;
+  } else if (Math.hypot(fish.tx - fish.x, fish.ty - fish.y) < 0.25) {
+    fish.legs--;
+    fish.tx = (Math.random() * 2 - 1) * hx * 0.8; fish.ty = (Math.random() * 2 - 1) * hy * 0.8;
+  }
+  fish.wob += dt * (4 + fish.speed * 9);
+  let turn = Math.atan2(fish.ty - fish.y, fish.tx - fish.x) - fish.dir;
+  turn = Math.atan2(Math.sin(turn), Math.cos(turn));
+  fish.dir += clamp(turn * 2.2, -2.4, 2.4) * dt * (alone ? 1 : 2.5);
+  const want = alone ? 0.42 + 0.22 * Math.sin(time * 0.9) : 1.5;
+  fish.speed += (want - fish.speed) * Math.min(1, dt * 3);
+  const a = fish.dir + 0.35 * Math.sin(fish.wob), ox = fish.x, oy = fish.y;
+  fish.x += Math.cos(a) * fish.speed * dt; fish.y += Math.sin(a) * fish.speed * dt;
+  stir(ox, oy, fish.x, fish.y, Math.cos(a) * fish.speed * 1.7, Math.sin(a) * fish.speed * 1.7, 0.065, 0.5);
+  if (Math.abs(fish.x) > hx + 0.24 || Math.abs(fish.y) > hy + 0.24) { fish.on = false; fish.rest = 6 + Math.random() * 8; }
+}
+
+// ---------------------------------------------------------------- stalks
+// Find where every eyeball is, then push apart any that overlap
+function jostle() {
+  for (let i = 0; i < count; i++) {
+    const s = i * 6, d = i * DYN, r = stat[s + 3], h = stat[s + 2] * (1 - SHRINK * dyn[d + 5]);
+    let x = stat[s], y = stat[s + 1], z = 0;
+    for (let n = 0; n <= 5; n++) {             // same spine as the vertex shader
+      const t = n < 5 ? (n + 0.5) / 5 : 1, e = t * (1.6 - 0.6 * t), len = n < 5 ? h / 5 : r * 0.85;
+      const ax = (dyn[d] + (dyn[d + 2] - dyn[d]) * t) * e, ay = (dyn[d + 1] + (dyn[d + 3] - dyn[d + 1]) * t) * e;
+      const m = Math.sqrt(ax * ax + ay * ay) + 1e-6, k = Math.min(m, MAX_BEND), sn = Math.sin(k) / m * len;
+      x += ax * sn; y += ay * sn; z += Math.cos(k) * len;
+    }
+    eyes[i * 4] = x; eyes[i * 4 + 1] = y; eyes[i * 4 + 2] = z; eyes[i * 4 + 3] = r;
+  }
+  shove.fill(0);
+  for (let p = 0; p < pairs.length; p += 2) {
+    const i = pairs[p], j = pairs[p + 1], a = i * 4, b = j * 4;
+    const dx = eyes[a] - eyes[b], dy = eyes[a + 1] - eyes[b + 1], dz = eyes[a + 2] - eyes[b + 2];
+    const R = (eyes[a + 3] + eyes[b + 3]) * 1.06, d2 = dx * dx + dy * dy + dz * dz;
+    if (d2 >= R * R) continue;
+    const flat = Math.sqrt(dx * dx + dy * dy) + 1e-4, f = (R - Math.sqrt(d2)) * 22 / flat;
+    shove[i * 2] += dx * f; shove[i * 2 + 1] += dy * f;
+    shove[j * 2] -= dx * f; shove[j * 2 + 1] -= dy * f;
+  }
+}
+
+function step(dt) {
+  time += dt;
+
+  const mx = ptr.x - ptr.px, my = ptr.y - ptr.py, ease = Math.min(1, dt * 22);
+  ptr.vx += (mx / dt - ptr.vx) * ease; ptr.vy += (my / dt - ptr.vy) * ease;
+  const speed = Math.hypot(ptr.vx, ptr.vy), cap = Math.min(1, 3.2 / (speed || 1));
+  if (ptr.on && speed > 0.02)
+    stir(ptr.px, ptr.py, ptr.x, ptr.y, ptr.vx * cap, ptr.vy * cap, 0.085, Math.min(1, dt * 26));
+  ptr.px = ptr.x; ptr.py = ptr.y;
+  ptr.presence += ((ptr.on ? 1 : 0) - ptr.presence) * Math.min(1, dt * 5);
+  const holding = ptr.down && time - ptr.since > HOLD;
+  ptr.grip += ((holding ? 1 : 0) - ptr.grip) * Math.min(1, dt * (holding ? 3.2 : 9));
+
+  swim(dt);
+  flow(dt);
+  for (const r of rings) r.t += dt;
+  rings = rings.filter(r => r.t < 2.6);
+
+  jostle();
+  const swell = SWELL * (calm.matches ? 0.35 : 1), t = time;
+  const part = ptr.presence, reach = TOUCH_R + 0.035 * Math.min(speed, 2) + (HOLD_R - TOUCH_R) * ptr.grip;
+  const shy = Math.max(SHY_R, reach * 1.35);
+  const up = Math.min(1, dt * 9), down = Math.exp(-dt * 1.3);
+  // what there is to look at: the cursor, else the unseen swimmer, else nothing much
+  const seen = ptr.on || (ptr.lastSeen > 0 && time - ptr.lastSeen < 2.5), look = seen ? ptr : fish.on ? fish : null;
+
+  for (let i = 0; i < count; i++) {
+    const s = i * 6, d = i * DYN, w = i * 4, q = i * 3, o = i * MIND;
+    const x = stat[s], y = stat[s + 1], h = stat[s + 2];
+    const ex = eyes[w], ey = eyes[w + 1];
+    let excite = 0, fright = 0;
+
+    // the slow swell
+    const phase = x * 2.1 + y * 1.1 - t * 0.85 + 0.8 * Math.sin(y * 1.7 + t * 0.21);
+    const gust = 0.65 + 0.35 * Math.sin(x * 0.9 - y * 1.6 + t * 0.33);
+    let fx = rate[q + 1] + swell * gust * (Math.sin(phase) + 0.25);
+    let fy = rate[q + 2] + swell * gust * 0.6 * Math.sin(phase * 0.8 + 1.7 + y);
+
+    // moving water
+    const gx = (x + OX) / CELL, gy = (y + OY) / CELL;
+    const u = sample(U, gx, gy), v = sample(V, gx, gy), sp = Math.sqrt(u * u + v * v);
+    const push = FLOW_GAIN / (1 + 0.75 * sp);
+    fx += u * push + shove[i * 2]; fy += v * push + shove[i * 2 + 1];
+    excite += sp * 0.6;
+
+    // shockwaves: a crest running outwards, with a weaker pull behind it
+    for (const r of rings) {
+      const dx = x - r.x, dy = y - r.y, dist = Math.sqrt(dx * dx + dy * dy) + 1e-4;
+      const z = (dist - r.t * 1.45) / 0.13;
+      if (z > 3 || z < -5) continue;
+      const amp = r.power * 2.3 * Math.exp(-r.t * 1.15);
+      const f = amp * (Math.exp(-z * z) - 0.35 * Math.exp(-(z + 2.2) * (z + 2.2)));
+      fx += dx / dist * f; fy += dy / dist * f;
+      excite += Math.max(0, f) * 0.8;
+      fright = Math.max(fright, smooth(0.35, 1.1, f));
+    }
+
+    // lean away from the cursor, and pull right in when it touches the stalk or the eye
+    if (part > 0.01) {
+      const dx = ptr.x - x, dy = ptr.y - y, dist = Math.sqrt(dx * dx + dy * dy) + 1e-4;
+      if (dist < shy) {
+        const k = 1 - dist / shy, f = part * k * (2 - k) * 1.35 * Math.min(1, dist / 0.025);
+        fx -= dx / dist * f; fy -= dy / dist * f;
+        excite += part * k * 0.8;
+      }
+      const near = Math.min(dist, Math.hypot(ptr.x - ex, ptr.y - ey) + 0.05);
+      fright = Math.max(fright, part * smooth(reach, reach * 0.6, near));
+    }
+    if (fish.on) fright = Math.max(fright, 0.8 * smooth(0.13, 0.06, Math.hypot(fish.x - x, fish.y - y)));
+
+    // fear: hide at once, wait, peek out, and only then come all the way back
+    if (fright > 0.05 && fright >= mind[o] * 0.8) {
+      mind[o] = Math.max(mind[o], fright);
+      mind[o + 1] = mind[o + 8] + (0.25 + 0.7 * Math.random()) * fright;
+    }
+    mind[o + 1] -= dt;
+    if (mind[o + 1] <= 0) mind[o] = 0;
+    const want = mind[o + 1] > mind[o + 8] ? mind[o] : mind[o] * 0.62, hide = dyn[d + 5];
+    dyn[d + 5] += (want - hide) * Math.min(1, dt * (want > hide ? 17 : 2.4 * mind[o + 2]));
+
+    // lids: shut while hiding, a slit while peeking, wide when worried, and the odd blink
+    mind[o + 3] -= dt;
+    if (mind[o + 3] < -0.13) mind[o + 3] = 1.5 + 6 * Math.random();
+    const worry = Math.min(1, excite);
+    const lid = mind[o + 3] < 0 ? 0 : (0.76 + 0.26 * worry) * (1 - smooth(0.32, 0.85, hide));
+    dyn[d + 6] += (lid - dyn[d + 6]) * Math.min(1, dt * (lid < dyn[d + 6] ? 32 : 13));
+    dyn[d + 7] += (0.50 - 0.20 * worry + 0.03 * Math.sin(t * 1.3 + i) - dyn[d + 7]) * Math.min(1, dt * 5);
+
+    // gaze: each eye follows at its own pace; with nothing to watch, it wanders
+    let lx, ly;
+    if (look) {
+      lx = look.x - ex; ly = look.y - ey;
+      const far = 0.76 / Math.sqrt(lx * lx + ly * ly + 0.05);
+      lx *= far; ly *= far;
+    } else {
+      mind[o + 6] -= dt;
+      if (mind[o + 6] < 0) {
+        const a = Math.random() * 6.2832, r = 0.6 * Math.sqrt(Math.random());
+        mind[o + 4] = Math.cos(a) * r; mind[o + 5] = Math.sin(a) * r;
+        mind[o + 6] = 0.6 + 2.6 * Math.random();
+      }
+      lx = mind[o + 4]; ly = mind[o + 5];
+    }
+    const turn = Math.min(1, dt * mind[o + 7]);
+    dyn[d + 8] += (lx - dyn[d + 8]) * turn; dyn[d + 9] += (ly - dyn[d + 9]) * turn;
+
+    const m = Math.sqrt(fx * fx + fy * fy);
+    if (m > MAX_BEND) { fx *= MAX_BEND / m; fy *= MAX_BEND / m; }
+
+    // two damped springs: the middle follows the water, the tip follows the middle
+    const k1 = 62 * rate[q], c1 = 2 * 0.55 * Math.sqrt(k1);
+    const k2 = 40 * rate[q], c2 = 2 * 0.50 * Math.sqrt(k2);
+    const tx = dyn[d] * 0.8 + fx * 0.2, ty = dyn[d + 1] * 0.8 + fy * 0.2;
+    vel[w]     = (vel[w]     + k1 * (fx - dyn[d])     * dt) / (1 + c1 * dt);
+    vel[w + 1] = (vel[w + 1] + k1 * (fy - dyn[d + 1]) * dt) / (1 + c1 * dt);
+    vel[w + 2] = (vel[w + 2] + k2 * (tx - dyn[d + 2]) * dt) / (1 + c2 * dt);
+    vel[w + 3] = (vel[w + 3] + k2 * (ty - dyn[d + 3]) * dt) / (1 + c2 * dt);
+    dyn[d] += vel[w] * dt; dyn[d + 1] += vel[w + 1] * dt;
+    dyn[d + 2] += vel[w + 2] * dt; dyn[d + 3] += vel[w + 3] * dt;
+
+    // glow comes on fast and fades slowly, so disturbances leave a trail
+    const e = Math.min(1, Math.max(0, excite - 0.06)), g = dyn[d + 4];
+    dyn[d + 4] = e > g ? g + (e - g) * up : Math.max(e, g * down);
+  }
+}
+
+// ---------------------------------------------------------------- drawing
+const PERSP = 0.15;
+// Meshes for one eyestalk, finest first: rings up the body, rings round the eyeball, sides
+const MESHES = [
+  [8, 12, 24],
+  [6, 8, 18],
+  [5, 6, 14],
+  [4, 3, 10],
+];
+// Quality levels, best first: which mesh to draw, which to cast shadows with, shadow map size,
+// antialiasing samples, least simulation steps per second, passes over the water, and sharpness
+const LEVELS = [
+  { mesh: 0, cast: 1, shadow: 2048, aa: 4, hz: 50, water: 10, res: 1 },
+  { mesh: 1, cast: 3, shadow: 2048, aa: 4, hz: 50, water: 10, res: 1 },
+  { mesh: 2, cast: 3, shadow: 1024, aa: 2, hz: 30, water: 6, res: 1 },
+  { mesh: 2, cast: 3, shadow: 1024, aa: 2, hz: 30, water: 6, res: 0.8 },
+  { mesh: 2, cast: 3, shadow: 1024, aa: 2, hz: 30, water: 6, res: 0.64 },
+  { mesh: 2, cast: 3, shadow: 1024, aa: 0, hz: 30, water: 6, res: 0.5 },
+];
+const WORST = LEVELS.length - 1;
+const phone = matchMedia('(pointer: coarse)').matches && Math.min(screen.width, screen.height) < 600;
+const weak = (navigator.hardwareConcurrency || 8) <= 4 || (navigator.deviceMemory || 8) <= 2;
+let level = weak ? 2 : phone ? 1 : 0;    // a first guess; tune() corrects it either way
+let prog, stalks, statBuf, dynBuf, quadVao, shadowFb, shadowTex, shadowSize, targets;
+
+function initGL() {
+  prog = {
+    stalk: program(STALK_VS, STALK_FS),
+    cast: program(STALK_VS, HEAD + 'void main() {}'),
+    floor: program(QUAD_VS, FLOOR_FS),
+    bright: program(QUAD_VS, BRIGHT_FS),
+    blur: program(QUAD_VS, BLUR_FS),
+    final: program(QUAD_VS, FINAL_FS),
+  };
+  statBuf = gl.createBuffer(); dynBuf = gl.createBuffer();
+  quadVao = gl.createVertexArray();
+  stalks = MESHES.map(mesh);
+  gl.bindVertexArray(null);
+  gl.enable(gl.CULL_FACE);               // never shade the far side of a stalk
+  shadowFb = gl.createFramebuffer();
+  shadowTex = null; shadowSize = 0;
+}
+
+// one eyestalk: rings up the body, then the eyeball
+function mesh([body, cap, sides]) {
+  const rows = [], verts = [], idx = [];
+  for (let i = 0; i <= body; i++) rows.push([i / body, 0, 0]);
+  for (let i = 0; i <= cap; i++) rows.push([1, -1.16 + (Math.PI / 2 + 1.16) * i / cap, 1]);
+  rows.reverse();                        // top first, so it hides what is beneath before that gets shaded
+  rows.forEach((r, j) => {
+    for (let i = 0; i <= sides; i++) {
+      verts.push(...r, i / sides * Math.PI * 2);
+      if (j && i) {
+        const a = (j - 1) * (sides + 1) + i - 1, b = a + sides + 1;
+        idx.push(a, b, a + 1, a + 1, b, b + 1);
+      }
+    }
+  });
+  const vao = gl.createVertexArray();
+  gl.bindVertexArray(vao);
+  gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(verts), gl.STATIC_DRAW);
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, gl.createBuffer());
+  gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint16Array(idx), gl.STATIC_DRAW);
+  const attr = (loc, n, stride, off, inst) => {
+    gl.enableVertexAttribArray(loc);
+    gl.vertexAttribPointer(loc, n, gl.FLOAT, false, stride * 4, off * 4);
+    gl.vertexAttribDivisor(loc, inst);
+  };
+  attr(0, 3, 4, 0, 0); attr(1, 1, 4, 3, 0);
+  gl.bindBuffer(gl.ARRAY_BUFFER, statBuf);
+  attr(2, 4, 6, 0, 1); attr(3, 2, 6, 4, 1);
+  gl.bindBuffer(gl.ARRAY_BUFFER, dynBuf);
+  attr(4, 4, DYN, 0, 1); attr(5, 4, DYN, 4, 1); attr(6, 2, DYN, 8, 1);
+  return { vao, n: idx.length };
+}
+function drawStalks(which) {
+  const { vao, n } = stalks[which];
+  gl.bindVertexArray(vao);
+  gl.drawElementsInstanced(gl.TRIANGLES, n, gl.UNSIGNED_SHORT, 0, count);
+}
+
+function sizeShadow() {
+  const size = LEVELS[level].shadow;
+  if (size === shadowSize) return;
+  shadowSize = size;
+  gl.deleteTexture(shadowTex);
+  shadowTex = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D, shadowTex);
+  gl.texStorage2D(gl.TEXTURE_2D, 1, gl.DEPTH_COMPONENT24, size, size);
+  for (const [k, v] of [['MIN_FILTER', 'LINEAR'], ['MAG_FILTER', 'LINEAR'], ['WRAP_S', 'CLAMP_TO_EDGE'], ['WRAP_T', 'CLAMP_TO_EDGE'],
+                        ['COMPARE_MODE', 'COMPARE_REF_TO_TEXTURE'], ['COMPARE_FUNC', 'LEQUAL']])
+    gl.texParameteri(gl.TEXTURE_2D, gl['TEXTURE_' + k], gl[v]);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, shadowFb);
+  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.TEXTURE_2D, shadowTex, 0);
+  gl.drawBuffers([gl.NONE]);
+}
+
+function colourTarget(w, h) {
+  const tex = gl.createTexture(), fb = gl.createFramebuffer();
+  gl.bindTexture(gl.TEXTURE_2D, tex);
+  gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA8, w, h);
+  for (const k of ['MIN_FILTER', 'MAG_FILTER']) gl.texParameteri(gl.TEXTURE_2D, gl['TEXTURE_' + k], gl.LINEAR);
+  for (const k of ['WRAP_S', 'WRAP_T']) gl.texParameteri(gl.TEXTURE_2D, gl['TEXTURE_' + k], gl.CLAMP_TO_EDGE);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
+  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+  return { tex, fb, w, h };
+}
+function sizeTargets() {
+  const { res, aa } = LEVELS[level], dpr = Math.min(devicePixelRatio || 1, phone ? 1.5 : 2) * res;
+  const w = Math.max(1, Math.round(innerWidth * dpr)), h = Math.max(1, Math.round(innerHeight * dpr));
+  if (targets && targets.w === w && targets.h === h && targets.aa === aa) return;
+  canvas.width = w; canvas.height = h;
+  if (targets) {
+    for (const t of [targets.scene, targets.a, targets.b]) { gl.deleteTexture(t.tex); gl.deleteFramebuffer(t.fb); }
+    gl.deleteFramebuffer(targets.ms); targets.rbs.forEach(r => gl.deleteRenderbuffer(r));
+  }
+  const ms = gl.createFramebuffer(), rbs = [gl.createRenderbuffer(), gl.createRenderbuffer()];
+  const samples = Math.min(aa, gl.getParameter(gl.MAX_SAMPLES));
+  gl.bindFramebuffer(gl.FRAMEBUFFER, ms);
+  [[gl.RGBA8, gl.COLOR_ATTACHMENT0], [gl.DEPTH_COMPONENT24, gl.DEPTH_ATTACHMENT]].forEach(([fmt, at], i) => {
+    gl.bindRenderbuffer(gl.RENDERBUFFER, rbs[i]);
+    gl.renderbufferStorageMultisample(gl.RENDERBUFFER, samples, fmt, w, h);
+    gl.framebufferRenderbuffer(gl.FRAMEBUFFER, at, gl.RENDERBUFFER, rbs[i]);
+  });
+  // glow is blurred at a fixed size, so it looks the same on every screen
+  const bh = Math.min(270, h), bw = Math.max(1, Math.round(bh * w / h));
+  targets = { ms, rbs, w, h, aa, scene: colourTarget(w, h), a: colourTarget(bw, bh), b: colourTarget(bw, bh) };
+}
+
+function layout() {
+  const asp = innerWidth / innerHeight;
+  // small screens show a smaller patch, so the stalks stay a good size
+  const area = 1.6 * clamp(innerWidth * innerHeight / 9e5, 0.4, 1.25);
+  hx = Math.sqrt(area * asp); hy = Math.sqrt(area / asp);
+  ptr.on = false; fish.on = false; rings = [];
+  plant(); fillWater(); sizeTargets(); sizeShadow();
+  gl.bindBuffer(gl.ARRAY_BUFFER, statBuf);
+  gl.bufferData(gl.ARRAY_BUFFER, stat, gl.STATIC_DRAW);
+  gl.bindBuffer(gl.ARRAY_BUFFER, dynBuf);
+  gl.bufferData(gl.ARRAY_BUFFER, dyn, gl.DYNAMIC_DRAW);
+}
+
+function quad(pr, target, tex, sx, sy) {
+  gl.bindFramebuffer(gl.FRAMEBUFFER, target ? target.fb : null);
+  gl.viewport(0, 0, target ? target.w : canvas.width, target ? target.h : canvas.height);
+  gl.useProgram(pr.p);
+  gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, tex);
+  gl.uniform1i(pr.u.uTex, 0);
+  if (pr.u.uStep) gl.uniform2f(pr.u.uStep, sx, sy);
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+}
+
+function draw() {
+  const { stalk, cast, floor, bright, blur, final } = prog, T = targets, sx = hx + 0.45, sy = hy + 0.45;
+  gl.bindBuffer(gl.ARRAY_BUFFER, dynBuf);
+  gl.bufferSubData(gl.ARRAY_BUFFER, 0, dyn);
+  gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, null);
+
+  gl.enable(gl.DEPTH_TEST);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, shadowFb);
+  gl.viewport(0, 0, shadowSize, shadowSize);
+  gl.clear(gl.DEPTH_BUFFER_BIT);
+  gl.useProgram(cast.p);
+  gl.uniform1i(cast.u.uShadowPass, 1);
+  gl.uniform2f(cast.u.uShadowHalf, sx, sy);
+  drawStalks(LEVELS[level].cast);
+
+  gl.bindFramebuffer(gl.FRAMEBUFFER, T.ms);
+  gl.viewport(0, 0, T.w, T.h);
+  gl.clearColor(0, 0, 0, 0);
+  gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+  gl.bindTexture(gl.TEXTURE_2D, shadowTex);
+  for (const pr of [stalk, floor]) {
+    gl.useProgram(pr.p);
+    gl.uniform2f(pr.u.uHalf, hx, hy);
+    gl.uniform2f(pr.u.uShadowHalf, sx, sy);
+    gl.uniform1i(pr.u.uShadow, 0);
+    gl.uniform1f(pr.u.uTime, time % 1000);
+    gl.uniform3f(pr.u.uLamp, ptr.x, ptr.y, ptr.presence);
+    if (pr === stalk) {
+      gl.uniform1i(pr.u.uShadowPass, 0);
+      gl.uniform1f(pr.u.uPersp, PERSP);
+      drawStalks(LEVELS[level].mesh);
+    } else {
+      gl.bindVertexArray(quadVao);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+    }
+  }
+  gl.disable(gl.DEPTH_TEST);
+
+  gl.bindFramebuffer(gl.READ_FRAMEBUFFER, T.ms);
+  gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, T.scene.fb);
+  gl.blitFramebuffer(0, 0, T.w, T.h, 0, 0, T.w, T.h, gl.COLOR_BUFFER_BIT, gl.NEAREST);
+
+  quad(bright, T.a, T.scene.tex, 0.25 / T.a.w, 0.25 / T.a.h);
+  for (const r of [1, 2, 3.2]) {
+    quad(blur, T.b, T.a.tex, r / T.a.w, 0);
+    quad(blur, T.a, T.b.tex, 0, r / T.a.h);
+  }
+  gl.useProgram(final.p);
+  gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, T.a.tex);
+  gl.uniform1i(final.u.uBloom, 1);
+  gl.uniform1f(final.u.uTime, time % 1000);
+  quad(final, null, T.scene.tex);
+}
+
+// ---------------------------------------------------------------- main loop
+let last = 0;
+
+// If the machine can't keep up, drop a quality level; once it has run smoothly for
+// a while, try the better one again, waiting longer each time that fails.
+const SLOW = 1 / 38, FAST = 1 / 50;      // seconds per frame
+let sum = 0, frames = 0, settle = 3, good = 0, wait = 10;
+let trial = 0;                           // frame time before trying a better level
+let probe = null, probed = false;        // checking whether the display itself is capped at 30 fps
+let capped = 0;                          // its frame time, if so
+function setLevel(n) {
+  level = n; sum = frames = 0; settle = 3;
+  sizeTargets(); sizeShadow();
+}
+function tune(gap) {
+  if (settle > 0) { settle--; return; }  // ignore the hiccup of changing level
+  sum += Math.min(gap, 0.25); frames++;
+  if (sum < 0.6 || (frames < 12 && sum < 1.2)) return;
+  const span = sum, mean = sum / frames;
+  sum = frames = 0;
+  if (probe) {                           // no faster even at the worst level: it's the display, not us
+    const { from, was } = probe;
+    probe = null;
+    if (mean > was * 0.9) { capped = was; setLevel(from); } else setLevel(from + 1);
+    return;
+  }
+  if (mean < SLOW) capped = 0;
+  if (trial) {
+    const failed = mean > Math.max(trial * 1.15, 1 / 55);
+    trial = 0;
+    if (failed) { wait = Math.min(wait * 2, 300); good = 0; setLevel(level + 1); return; }
+  }
+  const near30 = mean > 0.031 && mean < 0.036;
+  if (mean > Math.max(SLOW, capped * 1.15)) {
+    good = 0;
+    if (level === WORST) { if (near30) capped = mean; }
+    else if (near30 && !probed) { probed = true; probe = { from: level, was: mean }; setLevel(WORST); }
+    else setLevel(Math.min(WORST, level + (mean > 0.05 ? 2 : 1)));
+  } else if (mean < FAST || capped) {
+    if (mean < FAST) probed = false;
+    good += span;
+    if (level > 0 && good >= wait) { good = 0; trial = mean; setLevel(level - 1); }
+  } else good = 0;
+}
+function frame(now) {
+  requestAnimationFrame(frame);
+  if (gl.isContextLost()) return;
+  const gap = (now - last) / 1000; last = now;
+  if (gap <= 0) return;
+  // simulate real time in small steps, giving up after a long stall
+  const span = Math.min(gap, 0.08), n = Math.ceil(span * LEVELS[level].hz - 0.01);
+  for (let i = 0; i < n; i++) step(span / n);
+  tune(gap);            // before drawing, as resizing wipes the canvas
+  draw();
+}
+
+if (!gl) {
+  hint.textContent = 'This page needs WebGL 2, which this browser does not have switched on.';
+} else {
+  initGL();
+  layout();
+  let timer;
+  addEventListener('resize', () => { clearTimeout(timer); timer = setTimeout(layout, 150); });
+  canvas.addEventListener('webglcontextlost', e => e.preventDefault());
+  canvas.addEventListener('webglcontextrestored', () => { targets = null; initGL(); layout(); });
+  requestAnimationFrame(t => { last = t; requestAnimationFrame(frame); });
+}
+</script>
+</body>
+</html>
